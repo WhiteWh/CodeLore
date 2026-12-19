@@ -51,11 +51,18 @@ pub fn main() -> ! {
     // a terminal: a caller that hands its own stdin on (a harness, a script, an
     // agent's shell) may keep that pipe open without writing, and a read would
     // wait for an EOF nobody sends.
-    if wants_stdin(&args) && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    // `--json-in <file>` reads the file, and a command line refused as it
+    // stands is refused before any wait.
+    let elsewhere = cli::input_file(&args).is_some() || cli::refused_before_input(&args);
+    if wants_stdin(&args) && !elsewhere && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         if implicit_stdin(&args) {
             // Nothing on the command line says input comes: wait for it only
             // while it is coming. A pipe that stays silent is no input.
             stdin = read_if_it_comes(std::time::Duration::from_secs(3));
+        } else if explicit_input(&args) {
+            // `--json-in`, `--batch`: input is due, but a pipe nobody writes
+            // to must not hold lore for ever.
+            stdin = read_if_it_comes(std::time::Duration::from_secs(cli::INPUT_WAIT_SECS));
         } else {
             let _ = std::io::stdin().read_to_end(&mut stdin);
         }
@@ -135,6 +142,12 @@ pub fn implicit_stdin(args: &[String]) -> bool {
         && !words.iter().any(|word| matches!(*word, "-s" | "--set" | "--batch" | "--json-in" | "--stdin") || word.starts_with("--set="))
 }
 
+/// `add` or `update` with `--json-in`/`--stdin` or `--batch`.
+fn explicit_input(args: &[String]) -> bool {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    matches!(command_word(&words), Some("add" | "update")) && words.iter().any(|word| matches!(*word, "--batch" | "--json-in" | "--stdin"))
+}
+
 /// stdin to its end when its first bytes come within `first`; nothing when
 /// the pipe stays silent that long (a harness that hands on an open pipe it
 /// never writes to). Once bytes come, the rest is waited for however long.
@@ -170,7 +183,7 @@ fn command_word<'a>(words: &[&'a str]) -> Option<&'a str> {
     let mut at = 0;
     while at < words.len() {
         let word = words[at];
-        if matches!(word, "-C" | "--by" | "--trailer") {
+        if matches!(word, "-C" | "--by" | "--trailer" | "--mode") {
             at += 2;
             continue;
         }

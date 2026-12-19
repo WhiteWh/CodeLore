@@ -51,6 +51,19 @@ pub const BUILD_COMMIT: &str = env!("LORE_BUILD_COMMIT");
 pub fn version_line() -> String {
     if BUILD_COMMIT.is_empty() { format!("lore {VERSION}") } else { format!("lore {VERSION} ({BUILD_COMMIT})") }
 }
+
+/// `lore --version --verbose`: the commit and its date for every build that
+/// could ask git, a git dependency's (Zerus) included - `lore 0.4.1 (9de6304,
+/// 2026-11-12)`. `--version` alone keeps its one word for such a build.
+pub fn version_line_verbose() -> String {
+    let commit = env!("LORE_SOURCE_COMMIT");
+    let date = env!("LORE_SOURCE_DATE");
+    match (commit.is_empty(), date.is_empty()) {
+        (true, _) => format!("lore {VERSION} (commit unknown: built without git)"),
+        (false, true) => format!("lore {VERSION} ({commit})"),
+        (false, false) => format!("lore {VERSION} ({commit}, {date})"),
+    }
+}
 pub const FORMAT_VERSION: u64 = 3;
 /// Record versions this lore reads; a record keeps the version it was written at.
 pub const READS: [u64; 3] = [1, 2, 3];

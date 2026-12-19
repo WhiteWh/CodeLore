@@ -486,10 +486,18 @@ fn write__Shared__two_writers_both_land() {
 }
 
 #[test]
-fn write__Shared__refuses_off_branch() {
+fn write__Shared__commits_to_the_branch_off_it() {
+    // Was `refuses_off_branch`: since 2026-12-16 a working tree on another
+    // branch commits to the configured one, whose checkout (none here) gets
+    // the live file; this working tree and its branch stay as they were.
     let case = Case::new("shared-tree");
     git(&case.root, &["checkout", "-q", "-b", "side"]);
-    case.refuse_in(&["add", "any", "--stdin", "--new"], &f("x").to_string());
+    let before = case.head();
+    let said = case.lore_in(&["add", "any", "--stdin", "--new"], &f("x").to_string());
+    assert!(said.contains("HEAD is `side`: the commit went to `main`"), "{said}");
+    assert_eq!(case.head(), before);
+    assert_ne!(git(&case.root, &["rev-parse", "main"]), before);
+    assert!(!case.file("lore/git.jsonl").exists());
 }
 
 #[test]

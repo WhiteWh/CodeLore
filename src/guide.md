@@ -34,14 +34,17 @@ half is off - rephrase with the words the record would use.
 
 One record, a few lines. **No story**: how it was found belongs in the commit
 message; the record says what it is. Every field has a length limit and lore
-refuses a record that is past it.
+refuses a record that is past it; `lore add --help` lists them, kind by kind.
 
-    lore add fault --json <<'EOF'
+    lore add fault --json-in <<'EOF'
     {"area": "<area>", "title": "<what it is, under 120 chars>",
      "symptom": "<what is observed>", "signals": ["<exact text it prints>"],
      "cause": "<why>", "fix": "<what to do>", "check": "<the command that sees it>",
      "status": "live", "refs": {"commits": ["<sha>"], "files": ["<path>"]}}
     EOF
+
+The JSON comes on stdin, or from a file: `lore add fault --json-in record.json`
+(`--json` only makes the output JSON).
 
 - **fault**: `symptom`, `signals`, `cause`, `fix`, `check`; status `live` / `cured` / `obsolete` / `superseded`.
 - **reading**: `what`, `command`, `value`, `measured_at` (a commit); status `current` / `superseded`.

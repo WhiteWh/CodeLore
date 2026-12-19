@@ -2,7 +2,8 @@
 //! `lore 0.4.1 (5fd9ae0)`, and `(5fd9ae0+)` when the tree had uncommitted
 //! changes. Builds that cannot ask git (a source archive, no git on PATH) say
 //! the version alone. A package that builds `lore` from a pinned git revision
-//! of this crate gets that revision.
+//! of this crate gets the version alone from `--version`, whose word its
+//! packaging checks, and the revision and its date from `--version --verbose`.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,6 +19,9 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
     let mut build = String::new();
+    // `lore --version --verbose`: every build that can ask git names its commit.
+    let mut source = String::new();
+    let mut source_date = String::new();
     // A git dependency (cargo's `git/checkouts`): the depending package's pin
     // already names the commit, and its packaging checks `lore --version` word
     // for word (Zerus), so such a build says the version alone.
@@ -27,11 +31,17 @@ fn main() {
     // not report that one's commit.
     let toplevel = git(&dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
     let own = toplevel.as_ref().and_then(|top| std::fs::canonicalize(top).ok()) == std::fs::canonicalize(&dir).ok();
-    if own && !dependency {
+    if own {
         if let Some(sha) = git(&dir, &["rev-parse", "--short=7", "HEAD"]) {
-            let dirty = git(&dir, &["status", "--porcelain", "--", "src", "Cargo.toml", "Cargo.lock", "build.rs"]).is_some_and(|out| !out.is_empty());
-            build = format!("{sha}{}", if dirty { "+" } else { "" });
+            let dirty = !dependency && git(&dir, &["status", "--porcelain", "--", "src", "Cargo.toml", "Cargo.lock", "build.rs"]).is_some_and(|out| !out.is_empty());
+            source = format!("{sha}{}", if dirty { "+" } else { "" });
+            source_date = git(&dir, &["log", "-1", "--format=%cs", "HEAD"]).unwrap_or_default();
+            if !dependency {
+                build = source.clone();
+            }
         }
+    }
+    if own && !dependency {
         for name in ["HEAD", "index"] {
             if let Some(path) = git(&dir, &["rev-parse", "--git-path", name]) {
                 let path = if Path::new(&path).is_absolute() { PathBuf::from(path) } else { dir.join(path) };
@@ -50,6 +60,8 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=LORE_BUILD_COMMIT={build}");
+    println!("cargo:rustc-env=LORE_SOURCE_COMMIT={source}");
+    println!("cargo:rustc-env=LORE_SOURCE_DATE={source_date}");
     gpu_libraries();
 }
 

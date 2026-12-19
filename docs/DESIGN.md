@@ -198,6 +198,16 @@ Refusals are loud: the field, the rule, what to do. Nothing is half-written.
      the file never frees the commit stands, the live file stays as it was, a
      note says so, and the next write brings it up.
 
+  Steps 1-4 need only the branch, not `HEAD`. A working tree on another
+  branch (a linked worktree on a feature branch, lore writing to `main`)
+  commits to the branch all the same; step 5 then brings up the live file of
+  the worktree that has the branch checked out, by the same rule, or of none
+  when no worktree has it, and a note says the commit is not in this working
+  tree until the branch is merged in. A branch that does not exist is refused
+  rather than made from nothing. When the remote's branch has a record the
+  local one lacks (a commit pushed by hand; `git fetch` does not move a branch
+  checked out elsewhere), `update` says so and how to bring the branch up.
+
   The shared `.git/index` is touched in one case only: the entry for a file
   this write changed, when that entry still held the old `HEAD` blob (or was
   absent for a new file) - so `git status` stays clean for it. An entry

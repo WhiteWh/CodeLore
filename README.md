@@ -28,8 +28,9 @@ and hgs uses that copy first (`HGS_LORE`, else beside hgs, else PATH). Keep one
 `lore 0.4.x` and the earlier one on PATH wins:
 
 - **only Zerus's**: don't `cargo install` CodeLore; the pinned build is the one
-  everything runs. It prints the version alone (`lore 0.4.1`) - a build made as
-  another package's git dependency carries no commit, the pin names it.
+  everything runs. `--version` prints the version alone (`lore 0.4.1`), the word
+  Zerus's packaging checks; `lore --version --verbose` names the pinned commit
+  and its date (`lore 0.4.1 (034d35f, 2026-11-27)`).
 - **a CodeLore build in the same place** (working on CodeLore itself): uninstall
   the cargo copy and install over Zerus's -
   `cargo uninstall codelore; cargo install --path CodeLore --locked --root ~/.local`.
@@ -123,7 +124,7 @@ lore find - < traceback.txt          # paste an error, get the records that know
 lore find "push rejected" --stores all   # a store and its sub-stores (teams/...), each result marked
 lore for src/render/post/chain.py    # what is known about this file before you edit it
 
-lore add fault --json < record.json  # validated, de-duplicated, committed
+lore add fault --json-in record.json  # validated, de-duplicated, committed
 lore plans                           # live plans: open / done / dropped
 lore stale --days 14                 # open items nobody touched
 lore item drop api-v2#4 --reason "the v1 endpoint is enough for now"

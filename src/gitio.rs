@@ -514,13 +514,18 @@ pub fn write_shared(
     mut before_update: Option<&mut dyn FnMut()>,
     identity: Option<&Identity>,
 ) -> Result<Written> {
+    // Steps 1-4 need only the branch. Step 5 brings up the live file of the
+    // working tree that has the branch checked out: this one, another worktree
+    // of the repository (a linked worktree on a feature branch writes to
+    // `main`, which the main checkout has), or none.
     let current = current_branch(root);
-    if current.as_deref() != Some(branch) {
-        let at = match &current {
-            None => "detached".to_owned(),
-            Some(name) => format!("`{name}`"),
-        };
-        return Err(LoreError::new(format!("commit.mode is shared-tree on `{branch}`, but HEAD is {at} - refusing to move a branch the working tree is not on")));
+    let away = current.as_deref() != Some(branch);
+    let live_root = if away { checked_out_at(root, branch) } else { Some(root.to_path_buf()) };
+    if away && reference(root, &format!("refs/heads/{branch}")).is_none() {
+        let at = current.map_or_else(|| "detached".to_owned(), |name| format!("`{name}`"));
+        return Err(LoreError::new(format!(
+            "commit.mode is shared-tree on `{branch}`, but there is no branch `{branch}` and HEAD is {at} - create `{branch}`, or set commit.branch in lore.toml to the branch lore writes to"
+        )));
     }
     let mut notes = Vec::new();
     let text = message(subject, body, trailers);
@@ -566,13 +571,34 @@ pub fn write_shared(
         let old_value = base.clone().unwrap_or_else(|| "0".repeat(40));
         let update = git(root, &["update-ref", &target, &commit, &old_value], None, &[], false)?;
         if update.ok() {
-            notes.extend(sync_live(root, &old, &new)?);
+            if let Some(live_root) = &live_root {
+                notes.extend(sync_live(live_root, &old, &new)?);
+            }
+            if away {
+                let at = current.as_deref().map_or_else(|| "detached".to_owned(), |name| format!("`{name}`"));
+                let there = match &live_root {
+                    Some(dir) => format!("its live files are in {}", dir.display()),
+                    None => "no working tree has it checked out".to_owned(),
+                };
+                notes.push(format!("HEAD is {at}: the commit went to `{branch}` ({there}); this working tree's lore files get it when `{branch}` is merged in"));
+            }
             return Ok(Written { commit: Some(commit), notes });
         }
         last_err = String::from_utf8_lossy(&update.stderr).trim().to_owned();
         notes.push(format!("`{branch}` moved while writing (try {}); built again on the new head", attempt + 1));
     }
     Err(LoreError::new(format!("`{branch}` kept moving; nothing was committed after {tries} tries: {last_err}")))
+}
+
+/// The working tree of this repository that has `branch` checked out, if any.
+pub fn checked_out_at(root: &Path, branch: &str) -> Option<PathBuf> {
+    let listed = git(root, &["worktree", "list", "--porcelain"], None, &[], false).ok()?.text();
+    let target = format!("branch refs/heads/{branch}");
+    listed.split("\n\n").find_map(|block| {
+        let mut lines = block.lines();
+        let path = lines.next()?.strip_prefix("worktree ")?;
+        block.lines().any(|line| line == target).then(|| PathBuf::from(path))
+    })
 }
 
 fn private_index_path() -> PathBuf {

@@ -304,6 +304,91 @@ fn subcommands(command: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The options whose input may come from a file: `--json-in <file>`,
+/// `--batch <file>`; without one, or with `-`, it comes on stdin.
+const INPUT_OPTIONS: &[&str] = &["json-in", "batch"];
+
+/// Whether the word after `--json-in` or `--batch` is the input's file rather
+/// than the command's next word: `-`, or a word with `.`, `/` or `\` in it,
+/// which no kind and no record id has.
+pub fn names_input_file(word: &str) -> bool {
+    word == "-" || word.contains(['.', '/', '\\'])
+}
+
+/// The file `add` or `update` reads its input from (`--json-in <file>`,
+/// `--batch <file>`); `None` for stdin, and for any other command line.
+pub fn input_file(argv: &[String]) -> Option<String> {
+    let args = parse_args(argv).ok()?;
+    if !matches!(args.cmd().as_str(), "add" | "update") {
+        return None;
+    }
+    INPUT_OPTIONS.iter().filter_map(|name| args.one(name)).find(|value| value != "-")
+}
+
+/// `add` or `update` whose command line is refused as it stands: lore says so
+/// at once, without waiting for stdin first.
+pub fn refused_before_input(argv: &[String]) -> bool {
+    match parse_args(argv) {
+        Ok(args) => matches!(args.cmd().as_str(), "add" | "update") && check_shape(&args).is_err(),
+        Err(_) => false,
+    }
+}
+
+/// How long `--json-in` and `--batch` without a file wait for stdin's first
+/// bytes before they count it as empty: a harness that hands on a pipe it never
+/// writes to must not hold lore for ever.
+pub const INPUT_WAIT_SECS: u64 = 30;
+
+/// What `lore add --help` and `lore update --help` print; the kinds' fields follow.
+const ADD_HELP: &str = "usage: lore add <kind> [-s field=value]... [--new] [--skip-duplicates]
+       lore add <kind> --json-in [<file>|-]   one record, or a JSON list of them
+       lore add <kind> --batch [<file>|-]     JSONL, a record a line
+       lore update <id> -s field=value...
+       lore update [<id>] --json-in [<file>|-]   a patch; the id may be in it
+       lore update --batch [<file>|-]            JSONL patches, each with its `id`
+
+The input is JSON from --json-in or --batch. `--json`, before the command, only
+makes the output JSON. A file is a word with `.`, `/` or `\\` in it (./f, f.json);
+`-` or no file is stdin: --json-in and --batch wait 30 s for it to start, then
+refuse. With neither -s nor --json-in, JSON piped on stdin within 3 s is the input.
+
+-s field=value sets a field; field+=value appends to a list; field:=<json>
+takes JSON; field= removes it. refs.files+=<path> reaches into refs.
+
+Every record: `id` matches ^[a-z0-9][a-z0-9-]{1,47}$ (made from the title when
+left out; an item's is <plan>#<n>), `title` is at most 120 characters, `area` is
+one of lore.toml's areas, `status` starts at the kind's first. lore.toml's
+[limits] may lower a length (`fault.symptom = 400`), never raise it.
+
+The fields by kind: * required, (n) the most characters, each for a list's items.";
+
+/// The fields of each kind, for `lore add --help`.
+fn kinds_help(only: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    for kind in schema::KINDS.iter().filter(|kind| only.is_none_or(|only| only == kind.name)) {
+        let fields: Vec<String> = kind
+            .fields
+            .iter()
+            .map(|field| {
+                let mut text = field.name.to_owned();
+                if field.required {
+                    text.push('*');
+                }
+                if let Some(max) = field.max {
+                    text.push_str(&format!(" ({max})"));
+                }
+                if !field.when.is_empty() {
+                    text.push_str(&format!(" [{}]", field.when.join("|")));
+                }
+                text
+            })
+            .collect();
+        lines.push(format!("  {:9} {}", kind.name, fields.join(", ")));
+        lines.push(format!("  {:9} status: {}", "", kind.statuses.join(", ")));
+    }
+    lines.join("\n")
+}
+
 /// What `lore --help` prints.
 const HELP: &str = "usage: lore [-C <dir>] [--json] [--by <who>] [--trailer <k: v>] [--mode <commit mode>] [--text-only] <command> ...
 
@@ -321,8 +406,9 @@ search
                           for Claude Code hooks: the digest; what is known about a file about to change
   areas                   the areas and their record counts
 record
-  add <kind> [--json|--batch] [-s field=value]... [--new] [--skip-duplicates]
-  update <id> [-s field=value]... | update --batch
+  add <kind> [-s field=value]... | --json-in [<file>] | --batch [<file>]  [--new] [--skip-duplicates]
+  update <id> [-s field=value]... | update [<id>] --json-in [<file>] | update --batch [<file>]
+                          the input, the limits and each kind's fields: `lore add --help`
   supersede <old-id> <new-id>
 plans
   plans | items [--ready] | stale [--days N]
@@ -406,7 +492,16 @@ fn parse_args(argv: &[String]) -> std::result::Result<Args, Usage> {
                             args.options.entry((*long).to_owned()).or_default().push(value);
                         }
                         (Some((long, _, false)), _) => {
-                            args.options.entry((*long).to_owned()).or_default();
+                            let values = args.options.entry((*long).to_owned()).or_default();
+                            // `--json-in <file>`, `--batch <file>`: the input's file, `-` for stdin.
+                            if INPUT_OPTIONS.contains(long) {
+                                if let Some(value) = inline {
+                                    values.push(value);
+                                } else if let Some(next) = argv.get(index).filter(|next| names_input_file(next)) {
+                                    values.push(next.clone());
+                                    index += 1;
+                                }
+                            }
                         }
                         (None, Some(((long, _, _), value))) => args.options.entry((*long).to_owned()).or_default().push(value),
                         _ => return Err(Usage(format!("unrecognized arguments: {word}"))),
@@ -469,6 +564,11 @@ fn check_shape(args: &Args) -> std::result::Result<(), Usage> {
         "show" | "plan show" => positional(1, Some(1), "id"),
         "exists" => positional(1, None, "id"),
         "cover" => positional(1, Some(1), "doc"),
+        // `lore add fault --json-in f`: `f` reads as a second word, not a file.
+        "add" | "update" if args.positional.len() > 1 && INPUT_OPTIONS.iter().any(|name| args.flag(name) && args.one(name).is_none()) => {
+            let extra = &args.positional[args.positional.len() - 1];
+            Err(Usage(format!("unrecognized arguments: {extra} - a file for --json-in or --batch is a word with `.`, `/` or `\\` in it: ./{extra}")))
+        }
         "add" => {
             positional(1, Some(1), "kind")?;
             let kind = &args.positional[0];
@@ -595,8 +695,27 @@ fn json_reason(error: &serde_json::Error) -> String {
 
 /// stdin as UTF-8, whatever the console's code page.
 fn stdin_text(env: &Env) -> Result<String> {
-    let data = env.stdin.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&env.stdin);
-    String::from_utf8(data.to_vec()).map_err(|error| LoreError::new(format!("stdin is not UTF-8 ({error})")))
+    utf8_text(&env.stdin, "stdin")
+}
+
+fn utf8_text(bytes: &[u8], what: &str) -> Result<String> {
+    let data = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8(data.to_vec()).map_err(|error| LoreError::new(format!("{what} is not UTF-8 ({error})")))
+}
+
+/// The input of `add`, `update` and `cover --add`: the file `--json-in <file>`
+/// or `--batch <file>` names, or stdin; and what to call it in a refusal.
+fn input_text(ctx: &Ctx) -> Result<(String, String)> {
+    let file = INPUT_OPTIONS.iter().filter_map(|name| ctx.args.one(name)).find(|value| value != "-");
+    let Some(file) = file else { return Ok((stdin_text(ctx.env)?, "stdin".into())) };
+    let path = ctx.env.cwd.join(&file);
+    let bytes = std::fs::read(&path).map_err(|error| LoreError::new(format!("{file}: cannot read it ({error})")))?;
+    Ok((utf8_text(&bytes, &file)?, file))
+}
+
+/// Said when `--json-in` or `--batch` found stdin empty or silent.
+fn nothing_came(option: &str) -> String {
+    format!("expected JSON on stdin and got nothing (--{option} waits {INPUT_WAIT_SECS} s for it to start) - pipe it in, or name the file: --{option} <path>")
 }
 
 /// What `add` or `update` says when nothing came: no `-s`, no flag naming
@@ -613,23 +732,30 @@ fn stdin_given(ctx: &Ctx) -> bool {
     ctx.args.many("set").is_empty() && !ctx.env.stdin.iter().all(u8::is_ascii_whitespace)
 }
 
-fn read_stdin_json(env: &Env) -> Result<Value> {
-    let text = stdin_text(env)?;
+fn read_stdin_json(ctx: &Ctx) -> Result<Value> {
+    let (text, what) = input_text(ctx)?;
     if text.trim().is_empty() {
-        return Err(LoreError::new("expected JSON on stdin and got nothing"));
+        if what == "stdin" && ctx.args.flag("json-in") {
+            return Err(LoreError::new(nothing_came("json-in")));
+        }
+        return Err(LoreError::new(format!("expected JSON on {what} and got nothing")));
     }
-    serde_json::from_str(&text).map_err(|error| LoreError::new(format!("stdin is not JSON ({} at line {})", json_reason(&error), error.line())))
+    serde_json::from_str(&text).map_err(|error| LoreError::new(format!("{what} is not JSON ({} at line {})", json_reason(&error), error.line())))
 }
 
-fn read_stdin_jsonl(env: &Env) -> Result<Vec<Value>> {
+fn read_stdin_jsonl(ctx: &Ctx) -> Result<Vec<Value>> {
+    let (text, what) = input_text(ctx)?;
+    if text.trim().is_empty() && what == "stdin" && ctx.args.flag("batch") {
+        return Err(LoreError::new(nothing_came("batch")));
+    }
     let mut records = Vec::new();
-    for (index, line) in stdin_text(env)?.lines().enumerate() {
+    for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = serde_json::from_str(line).map_err(|error| LoreError::new(format!("stdin line {} is not JSON ({})", index + 1, json_reason(&error))))?;
+        let value: Value = serde_json::from_str(line).map_err(|error| LoreError::new(format!("{what} line {} is not JSON ({})", index + 1, json_reason(&error))))?;
         if !value.is_object() {
-            return Err(LoreError::new(format!("stdin line {} is not a JSON object", index + 1)));
+            return Err(LoreError::new(format!("{what} line {} is not a JSON object", index + 1)));
         }
         records.push(value);
     }
@@ -847,7 +973,14 @@ pub fn run(argv: &[&str], env: &Env) -> Output {
     // `lore --help`, `lore -h`, `lore help`, and `--help` after a command.
     let asked_help = argv.first().is_some_and(|word| word == "help") || argv.iter().take_while(|word| *word != "--").any(|word| word == "--help" || word == "-h");
     if asked_help {
-        io.say(HELP.trim_end());
+        let words: Vec<&str> = argv.iter().map(String::as_str).take_while(|word| *word != "--").collect();
+        let at = words.iter().position(|word| matches!(*word, "add" | "update"));
+        if let Some(at) = at {
+            let kind = words.get(at + 1).filter(|kind| words[at] == "add" && schema::kind(kind).is_some()).copied();
+            io.say(&format!("{ADD_HELP}\n{}", kinds_help(kind)));
+        } else {
+            io.say(HELP.trim_end());
+        }
         return Output { code: 0, stdout: io.out, stderr: io.err };
     }
     let args = match parse_args(&argv).and_then(|args| check_shape(&args).map(|_| args)) {
@@ -858,7 +991,8 @@ pub fn run(argv: &[&str], env: &Env) -> Output {
         }
     };
     if args.cmd() == "--version" {
-        io.say(&crate::version_line());
+        let verbose = argv.iter().any(|word| word == "--verbose" || word == "-v");
+        io.say(&if verbose { crate::version_line_verbose() } else { crate::version_line() });
         return Output { code: 0, stdout: io.out, stderr: io.err };
     }
     let json = args.json;
@@ -1365,9 +1499,9 @@ fn new_from_args(ctx: &Ctx, kind: &str) -> Result<Vec<Value>> {
         return Err(LoreError::new(NO_INPUT));
     }
     let mut records: Vec<Value> = if ctx.args.flag("batch") {
-        read_stdin_jsonl(ctx.env)?
+        read_stdin_jsonl(ctx)?
     } else if ctx.args.flag("json-in") || stdin_given(ctx) {
-        match read_stdin_json(ctx.env)? {
+        match read_stdin_json(ctx)? {
             Value::Array(items) => items,
             other => vec![other],
         }
@@ -1470,9 +1604,21 @@ fn explain_absent(ctx: &Ctx, mut error: LoreError) -> LoreError {
     let Ok(here) = crate::store::load_worktree(&ctx.config.root, &ctx.config.dir) else { return error };
     let here = here.by_id();
     let branch = &ctx.config.branch;
+    // The remote's branch may have it when the local one lags: a commit pushed
+    // by hand from another worktree, and `git fetch` does not move a branch
+    // checked out elsewhere.
+    let upstream = format!("{}/{branch}", ctx.config.remote);
+    let remote = gitio::reference(&ctx.config.root, &format!("refs/remotes/{upstream}")).and_then(|rev| ops::load_rev(&ctx.config, Some(&rev)).ok()).map(|snapshot| snapshot.by_id());
     let explain = |line: &str| -> Option<String> {
         let id = line.strip_suffix(" does not exist")?;
         let bare = id.trim_matches(['\'', '"']);
+        if remote.as_ref().is_some_and(|remote| remote.contains_key(bare)) {
+            let pull = match gitio::checked_out_at(&ctx.config.root, branch) {
+                Some(dir) => format!("`git -C {} merge --ff-only {upstream}`", dir.display()),
+                None => format!("`git fetch {} {branch}:{branch}`", ctx.config.remote),
+            };
+            return Some(format!("{id} is on {upstream} but not on the local branch {branch}, which lore writes to (commit.mode = shared-tree) - bring {branch} up first: {pull}"));
+        }
         here.contains_key(bare).then(|| {
             format!("{id} is in the working tree but not on branch {branch}, which lore writes to (commit.mode = shared-tree) - commit or merge it into {branch} first, then update it")
         })
@@ -1495,7 +1641,7 @@ fn update_inner(ctx: &mut Ctx, io: &mut Io) -> Result<i32> {
         if id.is_some() || !sets.is_empty() {
             return Err(LoreError::new("--batch reads every patch from stdin: give no id and no -s"));
         }
-        let patches = read_stdin_jsonl(ctx.env)?;
+        let patches = read_stdin_jsonl(ctx)?;
         let mut maps = Vec::new();
         for (index, patch) in patches.into_iter().enumerate() {
             if !patch.get("id").is_some_and(Value::is_string) {
@@ -1510,7 +1656,7 @@ fn update_inner(ctx: &mut Ctx, io: &mut Io) -> Result<i32> {
         if !sets.is_empty() {
             return Err(LoreError::new("--json-in reads the patch from stdin: give no -s"));
         }
-        let patch = read_stdin_json(ctx.env)?;
+        let patch = read_stdin_json(ctx)?;
         if patch.is_array() {
             return Err(LoreError::new("stdin holds a list; several patches go through `lore update --batch` (JSONL)"));
         }
@@ -1861,7 +2007,7 @@ fn cmd_cover(ctx: &mut Ctx, io: &mut Io) -> Result<i32> {
 }
 
 fn cover_write(ctx: &mut Ctx, io: &mut Io, path: String) -> Result<i32> {
-    let entries = if ctx.args.flag("add") { read_stdin_jsonl(ctx.env)? } else { Vec::new() };
+    let entries = if ctx.args.flag("add") { read_stdin_jsonl(ctx)? } else { Vec::new() };
     for (index, entry) in entries.iter().enumerate() {
         if !entry.get("part").is_some_and(Value::is_string) {
             return Err(LoreError::new(format!("stdin line {}: a parts list entry is {{\"part\": ..., \"records\": [...], \"skip\": ...}}", index + 1)));
