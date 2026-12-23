@@ -162,8 +162,8 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 
 /// For each new knowledge record (by position), the existing or earlier batch
 /// records that look like it, strongest first, at most three.
-pub fn candidates(config: &Config, existing: &[Value], new: &[Value], vectors: Option<&Vectors>) -> BTreeMap<usize, Vec<Match>> {
-    let existing: Vec<&Value> = existing.iter().filter(|record| KNOWLEDGE.contains(&get_str(record, "kind"))).collect();
+pub fn candidates<R: std::borrow::Borrow<Value>>(config: &Config, existing: &[R], new: &[Value], vectors: Option<&Vectors>) -> BTreeMap<usize, Vec<Match>> {
+    let existing: Vec<&Value> = existing.iter().map(R::borrow).filter(|record| KNOWLEDGE.contains(&get_str(record, "kind"))).collect();
     let mut memo: BTreeMap<*const Value, (BTreeSet<String>, String)> = BTreeMap::new();
     let mut seen = |record: &Value| -> (BTreeSet<String>, String) {
         memo.entry(record as *const Value).or_insert_with(|| (words(record), text_of(record))).clone()

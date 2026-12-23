@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::py::{repr_opt, repr_str};
 use crate::refs::Roots;
 use crate::schema::{area_of, generic_signal, item_id, item_moves, item_number, today, validate, UNDECIDED};
-use crate::store::{check_placement, is_lore_file, load_worktree, parse, path_of, serialize, Snapshot};
+use crate::store::{check_placement, load_worktree, parse, path_of, serialize, Snapshot};
 use crate::{cover, gitio, LoreError, Result, FORMAT_VERSION};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,16 +125,10 @@ fn transliterate(text: &str) -> String {
 pub fn load_rev(config: &Config, rev: Option<&str>) -> Result<Snapshot> {
     let Some(rev) = rev else { return Ok(Snapshot::default()) };
     let mut files = BTreeMap::new();
-    let wanted: Vec<String> = gitio::ls_tree(&config.root, Some(rev), &config.dir).into_iter().filter(|rel| is_lore_file(rel, &config.dir)).collect();
-    // One git process for all of them, not one per file.
-    let mut blobs = gitio::blobs(&config.root, rev, &wanted)?;
     let short: String = rev.chars().take(10).collect();
-    for rel in wanted {
-        let bytes = blobs
-            .remove(&rel)
-            .flatten()
-            .ok_or_else(|| LoreError::new(format!("{rel} is listed at {short} but git could not read it")))?;
-        files.insert(rel.clone(), parse(&bytes, &format!("{rel} at {short}"))?);
+    for (rel, bytes) in gitio::lore_files_at(&config.root, rev, &config.dir)?.iter() {
+        let records = gitio::parsed(&config.root, rel, bytes.clone(), |bytes| parse(bytes, &format!("{rel} at {short}")))?;
+        files.insert(rel.clone(), records);
     }
     Ok(Snapshot { files })
 }
@@ -143,7 +137,7 @@ pub fn load_rev(config: &Config, rev: Option<&str>) -> Result<Snapshot> {
 /// the working tree otherwise.
 pub fn base_snapshot(config: &Config) -> Result<Snapshot> {
     if config.commit_mode == "shared-tree" {
-        load_rev(config, gitio::reference(&config.root, &format!("refs/heads/{}", config.branch)).as_deref())
+        load_rev(config, gitio::branch_tip(&config.root, &config.branch).map(|(tip, _)| tip).as_deref())
     } else {
         load_worktree(&config.root, &config.dir)
     }
@@ -151,9 +145,9 @@ pub fn base_snapshot(config: &Config) -> Result<Snapshot> {
 
 /// Strongly connected components of more than one node (Tarjan), each sorted
 /// by item number.
-fn cycles(items: &BTreeMap<String, Value>) -> Vec<Vec<String>> {
+fn cycles(items: &BTreeMap<String, &Value>) -> Vec<Vec<String>> {
     struct State<'a> {
-        items: &'a BTreeMap<String, Value>,
+        items: &'a BTreeMap<String, &'a Value>,
         index: BTreeMap<String, usize>,
         low: BTreeMap<String, usize>,
         on: BTreeSet<String>,
@@ -170,7 +164,7 @@ fn cycles(items: &BTreeMap<String, Value>) -> Vec<Vec<String>> {
         state.counter += 1;
         state.stack.push(node.to_owned());
         state.on.insert(node.to_owned());
-        for next in deps(&state.items[node]) {
+        for next in deps(state.items[node]) {
             if !state.items.contains_key(&next) {
                 continue;
             }
@@ -215,13 +209,13 @@ pub fn check_all(config: &Config, snapshot: &Snapshot) -> Vec<String> {
     for (_, record) in snapshot.records() {
         errs.extend(validate(record, &config.areas, Some(&config.limits)));
     }
-    errs.extend(relations(&snapshot.by_id()));
+    errs.extend(relations(&snapshot.refs_by_id()));
     errs
 }
 
-pub fn relations(by_id: &BTreeMap<String, Value>) -> Vec<String> {
+pub fn relations(by_id: &BTreeMap<String, &Value>) -> Vec<String> {
     let mut errs = Vec::new();
-    let items: BTreeMap<String, Value> = by_id.iter().filter(|(_, record)| text(record, "kind") == Some("item")).map(|(id, record)| (id.clone(), record.clone())).collect();
+    let items: BTreeMap<String, &Value> = by_id.iter().filter(|(_, record)| text(record, "kind") == Some("item")).map(|(id, record)| (id.clone(), *record)).collect();
     for (rid, record) in by_id {
         // `ledger:<kind>:<key>` names a ledger entry, which `lore check` looks up.
         for target in refs_list(record, "records").into_iter().filter(|target| !target.starts_with(crate::ledger::REF_PREFIX)) {
@@ -280,7 +274,7 @@ pub fn relations(by_id: &BTreeMap<String, Value>) -> Vec<String> {
     }
     for (rid, record) in by_id {
         if text(record, "kind") == Some("plan") && text(record, "status") == Some("closed") {
-            let mut open: Vec<&Value> = items.values().filter(|item| text(item, "plan") == Some(rid) && text(item, "status").is_some_and(|status| UNDECIDED.contains(&status))).collect();
+            let mut open: Vec<&Value> = items.values().copied().filter(|item| text(item, "plan") == Some(rid) && text(item, "status").is_some_and(|status| UNDECIDED.contains(&status))).collect();
             open.sort_by_key(|item| item_number(text(item, "id").unwrap_or_default()));
             if !open.is_empty() {
                 let listed: Vec<String> = open.iter().map(|item| format!("{} ({})", text(item, "id").unwrap_or_default(), text(item, "status").unwrap_or_default())).collect();
@@ -412,17 +406,16 @@ pub fn apply(config: &Config, build: &Builder, options: &Options) -> Result<Outc
     let shared = mode == "shared-tree";
     let roots = options.roots.as_ref();
     let mut transform = |_old: &BTreeMap<String, Option<Vec<u8>>>, rev: Option<&str>| -> Result<BTreeMap<String, Vec<u8>>> {
-        let snapshot = if shared { load_rev(config, rev)? } else { load_worktree(&config.root, &config.dir)? };
+        let mut snapshot = if shared { load_rev(config, rev)? } else { load_worktree(&config.root, &config.dir)? };
         let changes = build(&snapshot)?;
-        let existing = snapshot.by_id();
+        let existing = snapshot.refs_by_id();
         let date = today();
-        let mut files = snapshot.files.clone();
         let mut errs: Vec<String> = Vec::new();
         let mut put: Vec<Value> = Vec::new();
         for change in &changes {
             let mut record = change.record.clone();
             let id = record.get("id").and_then(Value::as_str).map(str::to_owned);
-            let old = id.as_ref().and_then(|id| existing.get(id));
+            let old = id.as_ref().and_then(|id| existing.get(id)).copied();
             if change.is_new && old.is_some() {
                 errs.push(format!("{} already exists - update it, or give the new record another id", repr_opt(record.get("id"))));
                 continue;
@@ -472,31 +465,31 @@ pub fn apply(config: &Config, build: &Builder, options: &Options) -> Result<Outc
         }
         errs.extend(crate::ledger::ref_findings(config, &crate::ledger::refs_of(&put), false).0);
         if errs.is_empty() {
-            let pairs: Vec<(Value, Option<Value>)> = put.iter().map(|record| (record.clone(), text(record, "id").and_then(|id| existing.get(id)).cloned())).collect();
+            let pairs: Vec<(Value, Option<Value>)> = put.iter().map(|record| (record.clone(), text(record, "id").and_then(|id| existing.get(id)).map(|old| (*old).clone()))).collect();
             errs.extend(ref_errors(config, &pairs, rev, roots));
         }
         if !errs.is_empty() {
             return Err(LoreError::with("refused, nothing was written", errs));
         }
+        let before: BTreeSet<String> = check_placement(&snapshot, &config.dir).into_iter().chain(relations(&existing)).collect();
         for record in &put {
             let Some(rel) = path_of(record, &config.dir) else { continue };
             let id = text(record, "id");
-            let mut records: Vec<Value> = files.get(&rel).cloned().unwrap_or_default().into_iter().filter(|existing| text(existing, "id") != id).collect();
+            // the one file is copied, the rest stay shared
+            let records = std::sync::Arc::make_mut(snapshot.files.entry(rel).or_default());
+            records.retain(|existing| text(existing, "id") != id);
             records.push(record.clone());
-            files.insert(rel, records);
         }
-        let whole = Snapshot { files: files.clone() };
-        let before: BTreeSet<String> = check_placement(&snapshot, &config.dir).into_iter().chain(relations(&existing)).collect();
         // Only the faults this change causes: an untouched record already in
         // the base is `lore check`'s to report.
-        let errs: Vec<String> = check_placement(&whole, &config.dir).into_iter().chain(relations(&whole.by_id())).filter(|error| !before.contains(error)).collect();
+        let errs: Vec<String> = check_placement(&snapshot, &config.dir).into_iter().chain(relations(&snapshot.refs_by_id())).filter(|error| !before.contains(error)).collect();
         if !errs.is_empty() {
             return Err(LoreError::with("refused, nothing was written", errs));
         }
         let touched: BTreeSet<String> = put.iter().filter_map(|record| path_of(record, &config.dir)).collect();
         done = put.clone();
         Ok(touched.into_iter().map(|rel| {
-            let bytes = serialize(&files[&rel]);
+            let bytes = serialize(&snapshot.files[&rel]);
             (rel, bytes)
         }).collect())
     };
@@ -508,7 +501,7 @@ pub fn apply(config: &Config, build: &Builder, options: &Options) -> Result<Outc
     }
     // The message names what changes, not what was asked: a batch whose
     // patches mostly match what is there commits only the rest.
-    let known = base.by_id();
+    let known = base.refs_by_id();
     let probe: Vec<Change> = probe
         .into_iter()
         .filter(|change| change.is_new || text(&change.record, "id").and_then(|id| known.get(id)).is_none_or(|old| !same(&change.record, old)))
@@ -530,7 +523,7 @@ pub fn apply(config: &Config, build: &Builder, options: &Options) -> Result<Outc
     };
     let mut outcome = Outcome { commit: written.commit.clone(), records: done, notes: written.notes, pushed: None, push_error: None };
     if outcome.commit.is_some() && config.push {
-        let err = gitio::push(&config.root, &config.remote, &config.branch);
+        let err = gitio::push_commit(&config.root, &config.remote, &config.branch, outcome.commit.as_deref().unwrap_or_default());
         outcome.push_error = err.as_deref().map(first_line);
         outcome.pushed = Some(err.is_none());
     }
@@ -540,7 +533,7 @@ pub fn apply(config: &Config, build: &Builder, options: &Options) -> Result<Outc
 /// Gives each record without an id one: a slug of its title, or the next
 /// number in its plan. Ids in the same batch count.
 pub fn fill_ids(records: &[Value], snapshot: &Snapshot) -> Vec<Value> {
-    let mut taken: BTreeSet<String> = snapshot.by_id().into_keys().collect();
+    let mut taken: BTreeSet<String> = snapshot.refs_by_id().into_keys().collect();
     let mut next: BTreeMap<String, u64> = BTreeMap::new();
     for (_, record) in snapshot.records() {
         if text(record, "kind") == Some("item") {
@@ -633,7 +626,7 @@ pub type PatchFn = Box<dyn Fn(&Value) -> Result<Map<String, Value>>>;
 
 pub fn updater(rid: String, patch: Patch, reopen_reason: Option<String>) -> impl Fn(&Snapshot) -> Result<Vec<Change>> {
     move |snapshot| {
-        let by_id = snapshot.by_id();
+        let by_id = snapshot.refs_by_id();
         let current = by_id.get(&rid).ok_or_else(|| LoreError::new(format!("{} does not exist", repr_str(&rid))))?;
         let patch = match &patch {
             Patch::Fixed(map) => map.clone(),
@@ -646,7 +639,7 @@ pub fn updater(rid: String, patch: Patch, reopen_reason: Option<String>) -> impl
 /// Several patches, each naming its record by `id`, in one commit.
 pub fn updater_many(patches: Vec<Map<String, Value>>) -> impl Fn(&Snapshot) -> Result<Vec<Change>> {
     move |snapshot| {
-        let by_id = snapshot.by_id();
+        let by_id = snapshot.refs_by_id();
         let missing: Vec<String> = patches
             .iter()
             .filter_map(|patch| patch.get("id").and_then(Value::as_str))

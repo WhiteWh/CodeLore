@@ -31,23 +31,30 @@ thread_local! {
     static CALLS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs git in `root`. With `check`, a failure is a refusal naming the command.
-pub fn git(root: &Path, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)], check: bool) -> Result<Output> {
+fn note_call(name: &str) {
     CALLS.with(|calls| {
         if let Some(calls) = calls.borrow_mut().as_mut() {
-            calls.push(args.first().copied().unwrap_or_default().to_owned());
+            calls.push(name.to_owned());
         }
     });
+}
+
+fn command(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new("git");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    command.arg("-C").arg(root).args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    for (key, value) in env {
-        command.env(key, value);
-    }
+    command.arg("-C").arg(root).args(args).envs(env.iter().copied());
+    command
+}
+
+/// Runs git in `root`. With `check`, a failure is a refusal naming the command.
+pub fn git(root: &Path, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)], check: bool) -> Result<Output> {
+    note_call(args.first().copied().unwrap_or_default());
+    let mut command = command(root, args, env);
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| LoreError::new(format!("git {} failed: {error}", args.iter().take(3).copied().collect::<Vec<_>>().join(" "))))?;
     if let Some(input) = input {
         let mut stdin = child.stdin.take().expect("piped stdin");
@@ -90,6 +97,213 @@ thread_local! {
 /// How long a write waits for another process's write to the same repository.
 const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// What one write learns and asks for again, kept while the write lock is
+/// held: a git process costs about 0.1 s on Windows, parsing a large store more.
+#[derive(Default)]
+struct Kept {
+    root: PathBuf,
+    /// The locked file; None once the lock was given back early, or never had.
+    lock: Option<std::fs::File>,
+    common: Option<PathBuf>,
+    index: Option<PathBuf>,
+    /// The repository names objects by SHA-1, so lore can hash a blob itself.
+    sha1: bool,
+    /// The lore files at one revision: `(revision, folder, path -> bytes)`.
+    tree: Option<(String, String, Files)>,
+    /// Files already parsed: their bytes and records, by path.
+    parsed: BTreeMap<String, (std::sync::Arc<Vec<u8>>, Records)>,
+    /// `git var -l`: the configuration, then who commits.
+    vars: Option<String>,
+    /// The branch the write is built on: `(branch, tip, checked out here)`.
+    tip: Option<(String, String, bool)>,
+}
+
+type Files = std::sync::Arc<BTreeMap<String, std::sync::Arc<Vec<u8>>>>;
+/// One lore file's records, shared by every snapshot that holds the file.
+pub type Records = std::sync::Arc<Vec<serde_json::Value>>;
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads what the write in progress on `root` keeps; None outside one.
+fn kept<T>(root: &Path, body: impl FnOnce(&mut Kept) -> Option<T>) -> Option<T> {
+    KEPT.with(|kept| kept.borrow_mut().as_mut().filter(|kept| kept.root == root).and_then(body))
+}
+
+/// The lore files (`<dir>/*.jsonl`, `<dir>/plans/*.jsonl`) at the full commit
+/// hash `rev`, by path; read once per write.
+pub(crate) fn lore_files_at(root: &Path, rev: &str, dir: &str) -> Result<Files> {
+    if let Some(files) = kept(root, |kept| kept.tree.as_ref().filter(|(at, of, _)| at == rev && of == dir).map(|(_, _, files)| files.clone())) {
+        return Ok(files);
+    }
+    let files: Files = std::sync::Arc::new(read_lore_files(root, rev, dir)?);
+    kept(root, |kept| {
+        kept.tree = Some((rev.to_owned(), dir.to_owned(), files.clone()));
+        Some(())
+    });
+    Ok(files)
+}
+
+/// One `git cat-file --batch` answers for the folders and then for the files
+/// they name. A file whose bytes this write has read already (the working
+/// tree's copy, the same by its blob name) is not asked for.
+fn read_lore_files(root: &Path, rev: &str, dir: &str) -> Result<BTreeMap<String, std::sync::Arc<Vec<u8>>>> {
+    let mut batch = Batch::open(root)?;
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    let mut folders = vec![(dir.to_owned(), format!("{rev}:{dir}"))];
+    while let Some((folder, name)) = folders.pop() {
+        batch.ask(&name)?;
+        let Some((id, kind, listing)) = batch.answer()? else { continue };
+        if kind != "tree" {
+            continue;
+        }
+        for (mode, entry, id) in tree_entries(&listing, id.len() / 2) {
+            let path = format!("{folder}/{entry}");
+            if mode == "40000" && entry == "plans" && folder == dir {
+                folders.push((path, id));
+            } else if mode.starts_with("10") && crate::store::is_lore_file(&path, dir) {
+                wanted.push((path, id));
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    wanted.retain(|(path, id)| {
+        let same = kept(root, |kept| {
+            let (bytes, _) = kept.parsed.get(path).filter(|_| kept.sha1)?;
+            (sha1_name(bytes) == *id).then(|| bytes.clone())
+        });
+        let ask = same.is_none();
+        if let Some(bytes) = same {
+            files.insert(path.clone(), bytes);
+        }
+        ask
+    });
+    for (path, id) in wanted {
+        batch.ask(&id)?;
+        let Some((_, _, bytes)) = batch.answer()? else {
+            return Err(LoreError::new(format!("{path} is listed at {} but git could not read it", rev.chars().take(10).collect::<String>())));
+        };
+        files.insert(path, std::sync::Arc::new(bytes));
+    }
+    Ok(files)
+}
+
+/// `(mode, name, object)` of each entry of a tree object, `width` the bytes of
+/// an object's hash.
+fn tree_entries(data: &[u8], width: usize) -> Vec<(String, String, String)> {
+    let mut entries = Vec::new();
+    let mut rest = data;
+    while let Some(end) = rest.iter().position(|byte| *byte == 0).filter(|end| end + 1 + width <= rest.len()) {
+        let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+        let id = rest[end + 1..=end + width].iter().map(|byte| format!("{byte:02x}")).collect();
+        if let Some((mode, name)) = head.split_once(' ') {
+            entries.push((mode.to_owned(), name.to_owned(), id));
+        }
+        rest = &rest[end + 1 + width..];
+    }
+    entries
+}
+
+/// A `git cat-file --batch` that is asked one object at a time.
+struct Batch {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Batch {
+    fn open(root: &Path) -> Result<Self> {
+        note_call("cat-file");
+        let mut child = command(root, &["cat-file", "--batch"], &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| LoreError::new(format!("git cat-file --batch failed: {error}")))?;
+        let input = child.stdin.take().expect("piped stdin");
+        let output = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+        Ok(Self { child, input, output })
+    }
+
+    fn ask(&mut self, name: &str) -> Result<()> {
+        if writeln!(self.input, "{name}").and_then(|()| self.input.flush()).is_err() {
+            return Err(self.broken());
+        }
+        Ok(())
+    }
+
+    /// `(object, type, bytes)`, or None when there is no such object.
+    fn answer(&mut self) -> Result<Option<(String, String, Vec<u8>)>> {
+        use std::io::{BufRead, Read};
+        let mut header = String::new();
+        if !self.output.read_line(&mut header).is_ok_and(|read| read > 0) {
+            return Err(self.broken());
+        }
+        let header = header.trim_end();
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            return Ok(None);
+        }
+        let [id, kind, size] = header.split(' ').collect::<Vec<_>>()[..] else { return Err(self.broken()) };
+        let Ok(size) = size.parse::<usize>() else { return Err(self.broken()) };
+        let mut bytes = vec![0; size + 1]; // the content, then its newline
+        if self.output.read_exact(&mut bytes).is_err() {
+            return Err(self.broken());
+        }
+        bytes.pop();
+        Ok(Some((id.to_owned(), kind.to_owned(), bytes)))
+    }
+
+    /// Why git stopped answering (a corrupt object, no repository).
+    fn broken(&mut self) -> LoreError {
+        use std::io::Read;
+        let _ = self.child.kill();
+        let mut why = String::new();
+        if let Some(stderr) = self.child.stderr.as_mut() {
+            let _ = stderr.read_to_string(&mut why);
+        }
+        LoreError::new(format!("git cat-file --batch failed: {}", why.trim()))
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let _ = self.child.kill(); // it only reads
+        let _ = self.child.wait();
+    }
+}
+
+/// `parse` of one lore file, or the records the write in progress already has
+/// for the same bytes: the working tree's file and the branch's are mostly one.
+pub(crate) fn parsed(root: &Path, relative: &str, bytes: std::sync::Arc<Vec<u8>>, parse: impl FnOnce(&[u8]) -> Result<Vec<serde_json::Value>>) -> Result<Records> {
+    if let Some(records) = kept(root, |kept| kept.parsed.get(relative).filter(|(known, _)| *known == bytes).map(|(_, records)| records.clone())) {
+        return Ok(records);
+    }
+    let records: Records = parse(&bytes)?.into();
+    kept(root, |kept| {
+        kept.parsed.insert(relative.to_owned(), (bytes, records.clone()));
+        Some(())
+    });
+    Ok(records)
+}
+
+/// Waits for an exclusive lock on `file`; false when `WRITE_WAIT` went by.
+fn wait_for(file: &std::fs::File) -> bool {
+    use fs2::FileExt;
+    let started = std::time::Instant::now();
+    while file.try_lock_exclusive().is_err() {
+        if started.elapsed() >= WRITE_WAIT {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    true
+}
+
+fn open_lock(path: &Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()
+}
+
 /// One writer at a time per repository: `lore` reads a JSONL file, changes it
 /// and commits, and two processes doing that at once lose one's line (the
 /// later write replaces the file the earlier one changed) or meet git's
@@ -97,45 +311,67 @@ const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// and lost seven. The lock lives in the git folder all worktrees share; a
 /// write that cannot have it in two minutes is refused, nothing written.
 pub struct WriteLock {
-    file: Option<std::fs::File>,
+    /// The lock belongs to the thread that took it.
+    _thread: std::marker::PhantomData<*const ()>,
 }
 
 impl WriteLock {
     pub fn take(root: &Path) -> Result<Self> {
-        use fs2::FileExt;
-        if WRITES_HELD.with(|held| held.get()) > 0 {
-            WRITES_HELD.with(|held| held.set(held.get() + 1));
-            return Ok(Self { file: None });
-        }
-        let dir = common_dir(root).unwrap_or_else(|| root.join(".git"));
-        let path = dir.join("codelore-write.lock");
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
-        let Ok(file) = file else {
-            // a git folder this user cannot write: no lock, as before
-            WRITES_HELD.with(|held| held.set(held.get() + 1));
-            return Ok(Self { file: None });
-        };
-        let started = std::time::Instant::now();
-        while file.try_lock_exclusive().is_err() {
-            if started.elapsed() >= WRITE_WAIT {
-                return Err(LoreError::new(format!(
-                    "another lore write to this repository has held {} for {} s; nothing was written - try again",
-                    path.display(),
-                    WRITE_WAIT.as_secs()
-                )));
+        if WRITES_HELD.with(|held| held.get()) == 0 {
+            let mut fresh = Kept { root: root.to_path_buf(), ..Kept::default() };
+            // One process for the three; a git without `--show-object-format`
+            // answers the first alone.
+            let asked = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "index", "--show-object-format"], None, &[], false).ok().filter(Output::ok);
+            if let Some(output) = asked {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if let [common, index, format] = text.lines().map(str::trim).collect::<Vec<_>>()[..] {
+                    fresh.common = Some(PathBuf::from(common));
+                    fresh.index = Some(PathBuf::from(index));
+                    fresh.sha1 = format == "sha1";
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            if fresh.common.is_none() {
+                fresh.common = common_dir(root);
+            }
+            let path = fresh.common.clone().unwrap_or_else(|| root.join(".git")).join("codelore-write.lock");
+            // a git folder this user cannot write: no lock, as before
+            if let Some(file) = open_lock(&path) {
+                if !wait_for(&file) {
+                    return Err(LoreError::new(format!(
+                        "another lore write to this repository has held {} for {} s; nothing was written - try again",
+                        path.display(),
+                        WRITE_WAIT.as_secs()
+                    )));
+                }
+                fresh.lock = Some(file);
+            }
+            KEPT.with(|kept| *kept.borrow_mut() = Some(fresh));
         }
+        // A second take inside the first shares it.
         WRITES_HELD.with(|held| held.set(held.get() + 1));
-        Ok(Self { file: Some(file) })
+        Ok(Self { _thread: std::marker::PhantomData })
     }
+}
+
+/// Lets the next writer in although this thread's [`WriteLock`] still lives:
+/// the commit is made and only the push, which may take seconds, is left.
+fn let_next_writer_in() {
+    KEPT.with(|kept| {
+        if let Some(file) = kept.borrow_mut().as_mut().and_then(|kept| kept.lock.take()) {
+            let _ = fs2::FileExt::unlock(&file);
+        }
+    });
 }
 
 impl Drop for WriteLock {
     fn drop(&mut self) {
-        WRITES_HELD.with(|held| held.set(held.get().saturating_sub(1)));
-        if let Some(file) = &self.file {
-            let _ = fs2::FileExt::unlock(file);
+        let left = WRITES_HELD.with(|held| {
+            held.set(held.get().saturating_sub(1));
+            held.get()
+        });
+        if left == 0 {
+            let_next_writer_in();
+            KEPT.with(|kept| *kept.borrow_mut() = None);
         }
     }
 }
@@ -158,9 +394,17 @@ fn git_waiting(root: &Path, args: &[&str], input: Option<&[u8]>, env: &[(&str, &
     }
 }
 
+/// [`index_file`] where the write in progress knows it; no process.
+pub(crate) fn index_of_write(root: &Path) -> Option<PathBuf> {
+    kept(root, |kept| kept.index.clone())
+}
+
 /// The index of the worktree at `root` (`.git/index`, or a linked
 /// worktree's own), absolute.
 pub fn index_file(root: &Path) -> Option<PathBuf> {
+    if let Some(index) = index_of_write(root) {
+        return Some(index);
+    }
     let output = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"], None, &[], false).ok().filter(Output::ok)?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!text.is_empty()).then(|| PathBuf::from(text))
@@ -287,7 +531,11 @@ pub fn reference(root: &Path, name: &str) -> Option<String> {
 }
 
 pub fn blob(root: &Path, rev: Option<&str>, path: &str) -> Option<Vec<u8>> {
-    let spec = format!("{}:{path}", rev?);
+    let rev = rev?;
+    if let Some(bytes) = kept(root, |kept| kept.tree.as_ref().filter(|(at, _, _)| at == rev).and_then(|(_, _, files)| files.get(path).map(|bytes| bytes.to_vec()))) {
+        return Some(bytes);
+    }
+    let spec = format!("{rev}:{path}");
     let output = git(root, &["cat-file", "blob", &spec], None, &[], false).ok()?;
     output.ok().then_some(output.stdout)
 }
@@ -327,15 +575,6 @@ pub fn blobs(root: &Path, rev: &str, paths: &[String]) -> Result<BTreeMap<String
         }
     }
     Ok(result)
-}
-
-pub fn ls_tree(root: &Path, rev: Option<&str>, directory: &str) -> Vec<String> {
-    let Some(rev) = rev else { return Vec::new() };
-    let folder = format!("{directory}/");
-    match git(root, &["ls-tree", "-r", "--name-only", rev, "--", &folder], None, &[], false) {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).lines().filter(|line| !line.is_empty()).map(str::to_owned).collect(),
-        Err(_) => Vec::new(),
-    }
 }
 
 /// Each object name (`<sha>^{commit}`, `<rev>:<path>`) to the full hash it
@@ -401,6 +640,12 @@ pub fn files_touched(root: &Path, shas: &[String]) -> BTreeMap<String, BTreeSet<
 }
 
 pub fn user_name(root: &Path) -> String {
+    // A write asks git who commits anyway, and that answer holds the name.
+    if kept(root, |_| Some(())).is_some() {
+        if let Some(name) = vars(root).lines().rev().find_map(|line| line.strip_prefix("user.name=")) {
+            return name.trim().to_owned();
+        }
+    }
     git(root, &["config", "user.name"], None, &[], false).map(|output| output.text()).unwrap_or_default()
 }
 
@@ -479,26 +724,142 @@ pub fn write_plain(root: &Path, paths: &[String], transform: &mut Transform, sub
         write_or_refuse(root, path, data)?;
     }
     let changed: Vec<&str> = new.keys().map(String::as_str).collect();
-    let mut add = vec!["add", "--"];
-    add.extend(&changed);
-    let added = git_waiting(root, &add, None, &[])?;
-    if !added.ok() {
-        return Err(LoreError::new(format!("git add failed; the change is in the working tree: {}", String::from_utf8_lossy(&added.stderr).trim())));
-    }
+    let add = || -> Result<()> {
+        let mut add = vec!["add", "--"];
+        add.extend(&changed);
+        let added = git_waiting(root, &add, None, &[])?;
+        if !added.ok() {
+            return Err(LoreError::new(format!("git add failed; the change is in the working tree: {}", String::from_utf8_lossy(&added.stderr).trim())));
+        }
+        Ok(())
+    };
     let text = message(subject, body, trailers);
-    let mut commit = vec!["commit", "--only", "-q", "-F", "-", "--"];
+    // `commit --only` takes a file git tracks from the working tree itself.
+    let tracked = changed.iter().all(|path| old.get(*path).is_some_and(Option::is_some));
+    if !tracked {
+        add()?;
+    }
+    // git waits for its own housekeeping on Windows, now and then for half a
+    // minute; it is started after the commit instead, and not waited for.
+    let mut commit = vec!["-c", "maintenance.auto=false", "commit", "--only", "-q", "-F", "-", "--"];
     commit.extend(&changed);
     let env = identity_env(identity);
     let env: Vec<(&str, &str)> = env.iter().map(|(key, value)| (*key, value.as_str())).collect();
-    let output = git_waiting(root, &commit, Some(&text), &env)?;
+    let mut output = git_waiting(root, &commit, Some(&text), &env)?;
+    if !output.ok() && tracked {
+        let mut listed = vec!["ls-files", "--error-unmatch", "--"];
+        listed.extend(&changed);
+        if !git(root, &listed, None, &[], false)?.ok() {
+            // the file was there, but git did not know it
+            add()?;
+            output = git_waiting(root, &commit, Some(&text), &env)?;
+        }
+    }
     if !output.ok() {
         let err = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
         return Err(LoreError::new(format!("the commit failed; the change is in the working tree: {}", String::from_utf8_lossy(err).trim())));
     }
+    upkeep(root);
     Ok(Written { commit: head(root), notes: Vec::new() })
 }
 
-/// The branch's blobs plus this change, in a private index, moved by
+/// The housekeeping `git commit` ends with, unless the user turned it off,
+/// left running on its own.
+fn upkeep(root: &Path) {
+    const RUN: &str = "alias.lore-upkeep=!test \"$(git config --type=bool maintenance.auto)\" = false || git maintenance run --auto --quiet";
+    let _ = command(root, &["-c", RUN, "lore-upkeep"], &[]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+fn sha1_name(data: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {}\0", data.len()));
+    hash.update(data);
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The name git gives `data` as a blob, without a process where it can.
+fn blob_name(root: &Path, data: &[u8]) -> Result<String> {
+    if kept(root, |kept| kept.sha1.then_some(())).is_some() {
+        return Ok(sha1_name(data));
+    }
+    out(root, &["hash-object", "--no-filters", "--stdin"], Some(data), &[])
+}
+
+/// Where a commit waits between being built and becoming the branch's tip. A
+/// killed write leaves it behind; the next one writes over it.
+const PENDING: &str = "refs/codelore/pending";
+
+/// `git var -l`, asked once per write; empty when git refuses.
+fn vars(root: &Path) -> String {
+    if let Some(text) = kept(root, |kept| kept.vars.clone()) {
+        return text;
+    }
+    let text = git(root, &["var", "-l"], None, &[], false).ok().filter(Output::ok).map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+    kept(root, |kept| {
+        kept.vars = Some(text.clone());
+        Some(())
+    });
+    text
+}
+
+/// The author and committer lines git would sign a commit with now.
+fn signatures(root: &Path, env: &[(&str, &str)]) -> Result<(String, String)> {
+    let text = if env.is_empty() { vars(root) } else { String::new() };
+    let ask = |name: &str| -> Result<String> {
+        // after the configuration, whose values could hold such a line
+        match text.lines().rev().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')) {
+            Some(value) if !value.is_empty() => Ok(value.to_owned()),
+            _ => out(root, &["var", name], None, env),
+        }
+    };
+    Ok((ask("GIT_AUTHOR_IDENT")?, ask("GIT_COMMITTER_IDENT")?))
+}
+
+/// Commits `files` on top of `base` as [`PENDING`], without an index: git
+/// reads and writes only the folders on the way to them, so the cost does not
+/// grow with the repository (`read-tree` of 100 000 files took 1.6 s).
+fn build_commit(root: &Path, base: Option<&str>, files: &BTreeMap<String, Vec<u8>>, text: &[u8], env: &[(&str, &str)]) -> Result<String> {
+    let (author, committer) = signatures(root, env)?;
+    let mut input = format!("feature done\ncommit {PENDING}\nmark :1\nauthor {author}\ncommitter {committer}\ndata {}\n", text.len()).into_bytes();
+    input.extend(text);
+    input.push(b'\n');
+    if let Some(base) = base {
+        input.extend(format!("from {base}\n").bytes());
+    }
+    for (path, data) in files {
+        let path = path.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        input.extend(format!("M 100644 inline \"{path}\"\ndata {}\n", data.len()).bytes());
+        input.extend(data);
+        input.push(b'\n');
+    }
+    input.extend(b"get-mark :1\ndone\n");
+    // Loose objects as other git commands write, whatever the user's
+    // transfer.unpackLimit says: not a pack for every record.
+    let commit = out(root, &["-c", "fastimport.unpackLimit=100", "fast-import", "--quiet", "--force"], Some(&input), &[])?;
+    if commit.len() < 40 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(LoreError::new(format!("git fast-import named no commit: {commit}")));
+    }
+    Ok(commit)
+}
+
+/// The tip of `branch` and whether the working tree at `root` is on it, in
+/// one process. None when there is no such branch yet. The answer is left for
+/// the write that follows ([`write_shared`] takes it for its first try; a
+/// branch that moved since fails the compare-and-swap).
+pub fn branch_tip(root: &Path, branch: &str) -> Option<(String, bool)> {
+    let text = String::from_utf8_lossy(&git(root, &["for-each-ref", "--format=%(HEAD)%(objectname)", &format!("refs/heads/{branch}")], None, &[], false).ok()?.stdout).into_owned();
+    let line = text.lines().next()?;
+    let name = line.trim_start_matches(['*', ' ']);
+    let found = (!name.is_empty()).then(|| (name.to_owned(), line.starts_with('*')))?;
+    kept(root, |kept| {
+        kept.tip = Some((branch.to_owned(), found.0.clone(), found.1));
+        Some(())
+    });
+    Some(found)
+}
+
+/// The branch's files plus this change as a new commit, moved by
 /// compare-and-swap. `before_update` runs once before the first move (tests
 /// use it to move the branch underneath).
 #[allow(clippy::too_many_arguments)]
@@ -514,14 +875,17 @@ pub fn write_shared(
     mut before_update: Option<&mut dyn FnMut()>,
     identity: Option<&Identity>,
 ) -> Result<Written> {
+    let _lock = WriteLock::take(root)?;
     // Steps 1-4 need only the branch. Step 5 brings up the live file of the
     // working tree that has the branch checked out: this one, another worktree
     // of the repository (a linked worktree on a feature branch writes to
     // `main`, which the main checkout has), or none.
-    let current = current_branch(root);
+    let known = kept(root, |kept| kept.tip.take().filter(|(of, _, _)| of == branch).map(|(_, name, here)| (name, here)));
+    let mut tip = known.or_else(|| branch_tip(root, branch));
+    let current = if tip.as_ref().is_some_and(|(_, here)| *here) { Some(branch.to_owned()) } else { current_branch(root) };
     let away = current.as_deref() != Some(branch);
     let live_root = if away { checked_out_at(root, branch) } else { Some(root.to_path_buf()) };
-    if away && reference(root, &format!("refs/heads/{branch}")).is_none() {
+    if away && tip.is_none() {
         let at = current.map_or_else(|| "detached".to_owned(), |name| format!("`{name}`"));
         return Err(LoreError::new(format!(
             "commit.mode is shared-tree on `{branch}`, but there is no branch `{branch}` and HEAD is {at} - create `{branch}`, or set commit.branch in lore.toml to the branch lore writes to"
@@ -533,43 +897,20 @@ pub fn write_shared(
     let env = identity_env(identity);
     let env: Vec<(&str, &str)> = env.iter().map(|(key, value)| (*key, value.as_str())).collect();
     for attempt in 0..tries {
-        let base = reference(root, &format!("refs/heads/{branch}"));
+        let base = tip.take().map(|(name, _)| name).or_else(|| reference(root, &format!("refs/heads/{branch}")));
         let old: BTreeMap<String, Option<Vec<u8>>> = paths.iter().map(|path| (path.clone(), blob(root, base.as_deref(), path))).collect();
         let new = transform(&old, base.as_deref())?;
         if new.is_empty() {
             return Ok(Written { commit: None, notes: vec!["nothing changed".into()] });
         }
-        let index = private_index_path();
-        let index_text = index.to_string_lossy().into_owned();
-        let built = (|| -> Result<String> {
-            let index_env = [("GIT_INDEX_FILE", index_text.as_str())];
-            if let Some(base) = &base {
-                git(root, &["read-tree", base], None, &index_env, true)?;
-            }
-            for (path, data) in &new {
-                let sha = out(root, &["hash-object", "-w", "--no-filters", "--stdin"], Some(data), &[])?;
-                let info = format!("100644,{sha},{path}");
-                git(root, &["update-index", "--add", "--cacheinfo", &info], None, &index_env, true)?;
-            }
-            out(root, &["write-tree"], None, &index_env)
-        })();
-        let _ = std::fs::remove_file(&index);
-        let tree = built?;
-        let mut args = vec!["commit-tree".to_owned(), tree];
-        if let Some(base) = &base {
-            args.push("-p".into());
-            args.push(base.clone());
-        }
-        args.push("-F".into());
-        args.push("-".into());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let commit = out(root, &args, Some(&text), &env)?;
+        let commit = build_commit(root, base.as_deref(), &new, &text, &env)?;
         if let Some(hook) = before_update.take() {
             hook();
         }
         let target = format!("refs/heads/{branch}");
-        let old_value = base.clone().unwrap_or_else(|| "0".repeat(40));
-        let update = git(root, &["update-ref", &target, &commit, &old_value], None, &[], false)?;
+        let old_value = base.clone().unwrap_or_else(|| "0".repeat(commit.len()));
+        let moves = format!("update {target} {commit} {old_value}\ndelete {PENDING}\n");
+        let update = git(root, &["update-ref", "--stdin"], Some(moves.as_bytes()), &[], false)?;
         if update.ok() {
             if let Some(live_root) = &live_root {
                 notes.extend(sync_live(live_root, &old, &new)?);
@@ -587,6 +928,7 @@ pub fn write_shared(
         last_err = String::from_utf8_lossy(&update.stderr).trim().to_owned();
         notes.push(format!("`{branch}` moved while writing (try {}); built again on the new head", attempt + 1));
     }
+    let _ = git(root, &["update-ref", "-d", PENDING], None, &[], false);
     Err(LoreError::new(format!("`{branch}` kept moving; nothing was committed after {tries} tries: {last_err}")))
 }
 
@@ -599,12 +941,6 @@ pub fn checked_out_at(root: &Path, branch: &str) -> Option<PathBuf> {
         let path = lines.next()?.strip_prefix("worktree ")?;
         block.lines().any(|line| line == target).then(|| PathBuf::from(path))
     })
-}
-
-fn private_index_path() -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos());
-    std::env::temp_dir().join(format!("lore-index-{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// Bring each live file, and its entry in the shared index, to the new blob -
@@ -651,7 +987,7 @@ fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
 
 /// Whether `data` is what `path` held at one of its last `depth` commits.
 fn is_past_version(root: &Path, path: &str, data: &[u8]) -> bool {
-    let Ok(sha) = out(root, &["hash-object", "--no-filters", "--stdin"], Some(data), &[]) else { return false };
+    let Ok(sha) = blob_name(root, data) else { return false };
     let Ok(output) = git(root, &["log", "-n500", "--format=", "--raw", "--no-abbrev", "HEAD", "--", path], None, &[], false) else { return false };
     String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with(':')).any(|line| {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -668,13 +1004,13 @@ fn refresh_index_entry(root: &Path, path: &str, before: Option<&[u8]>, data: &[u
         ours.insert(None);
     }
     for bytes in [before, also].into_iter().flatten() {
-        ours.insert(Some(out(root, &["hash-object", "--no-filters", "--stdin"], Some(bytes), &[])?));
+        ours.insert(Some(blob_name(root, bytes)?));
     }
     let staged = listed.split_whitespace().nth(1).map(str::to_owned);
     if !ours.contains(&staged) {
         return Ok(None); // somebody staged something there
     }
-    let sha = out(root, &["hash-object", "--no-filters", "--stdin"], Some(data), &[])?;
+    let sha = blob_name(root, data)?;
     let info = format!("100644,{sha},{path}");
     let updated = git_waiting(root, &["update-index", "--add", "--cacheinfo", &info], None, &[])?;
     if !updated.ok() {
@@ -686,6 +1022,25 @@ fn refresh_index_entry(root: &Path, path: &str, before: Option<&[u8]>, data: &[u
         )));
     }
     Ok(None)
+}
+
+/// Pushes `commit`, made on `branch`, after letting the next writer in: the
+/// push talks to a server, and nobody else's write has to wait for it. Pushes
+/// themselves go one at a time; the one before may have carried this commit.
+pub fn push_commit(root: &Path, remote: &str, branch: &str, commit: &str) -> Option<String> {
+    let lock = kept(root, |kept| kept.common.clone()).and_then(|common| open_lock(&common.join("codelore-push.lock")));
+    let_next_writer_in();
+    if let Some(lock) = &lock {
+        if fs2::FileExt::try_lock_exclusive(lock).is_err() {
+            wait_for(lock);
+            let there = format!("refs/remotes/{remote}/{branch}");
+            if git(root, &["merge-base", "--is-ancestor", commit, &there], None, &[], false).is_ok_and(|output| output.ok()) {
+                return None;
+            }
+        }
+    }
+    // the lock goes with the file, at the end
+    push(root, remote, branch)
 }
 
 pub fn push(root: &Path, remote: &str, branch: &str) -> Option<String> {

@@ -186,7 +186,7 @@ pub fn path_of(record: &Value, lore_dir: &str) -> Option<String> {
 /// repository-relative path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
-    pub files: BTreeMap<String, Vec<Value>>,
+    pub files: BTreeMap<String, crate::gitio::Records>,
 }
 
 impl Snapshot {
@@ -196,6 +196,11 @@ impl Snapshot {
 
     pub fn all(&self) -> Vec<Value> {
         self.records().map(|(_, record)| record.clone()).collect()
+    }
+
+    /// [`by_id`](Self::by_id) without a copy of every record.
+    pub fn refs_by_id(&self) -> BTreeMap<String, &Value> {
+        self.records().filter_map(|(_, record)| record.get("id").and_then(Value::as_str).map(|id| (id.to_owned(), record))).collect()
     }
 
     /// Records by id; a later file wins, as Python's dict does.
@@ -242,7 +247,7 @@ pub fn load_worktree(root: &Path, lore_dir: &str) -> Result<Snapshot> {
     for path in lore_files(root, lore_dir) {
         let rel = relative(root, &path);
         let bytes = std::fs::read(&path).map_err(|error| LoreError::new(format!("{rel}: {error}")))?;
-        let records = parse(&bytes, &rel)?;
+        let records = crate::gitio::parsed(root, &rel, bytes.into(), |bytes| parse(bytes, &rel))?;
         files.insert(rel, records);
     }
     Ok(Snapshot { files })

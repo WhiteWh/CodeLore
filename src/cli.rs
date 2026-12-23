@@ -908,6 +908,8 @@ impl<'a> Ctx<'a> {
     }
 
     fn write(&self, io: &mut Io, build: &ops::Builder, subject: Option<String>, notes: Vec<String>) -> Result<i32> {
+        // held here already, so that git is asked once who writes and where
+        let _lock = gitio::WriteLock::take(&self.config.root)?;
         let by = self.by();
         let options = Options {
             by: by.clone(),
@@ -1541,7 +1543,8 @@ fn cmd_add(ctx: &mut Ctx, io: &mut Io) -> Result<i32> {
     // Held from the duplicate check to the commit: two agents adding the same
     // fault at once both passed the check before. `apply` takes it again, free.
     let _lock = gitio::WriteLock::take(&ctx.config.root)?;
-    let existing = ctx.records()?;
+    let here = store::load_worktree(&ctx.config.root, &ctx.config.dir)?;
+    let existing: Vec<&Value> = here.records().map(|(_, record)| record).collect();
     let mut found = dedupe::candidates(&ctx.config, &existing, &records, None);
     let mut blocking: BTreeMap<usize, Vec<dedupe::Match>> = found.iter().filter(|(_, matches)| matches.iter().any(|m| m.blocking)).map(|(at, matches)| (*at, matches.clone())).collect();
     let count = records.len();
@@ -1709,8 +1712,8 @@ fn cmd_check(args: &Args, env: &Env, io: &mut Io) -> Result<i32> {
             }
         }
     }
-    let snapshot = Snapshot { files };
-    let count: usize = snapshot.files.values().map(Vec::len).sum();
+    let snapshot = Snapshot { files: files.into_iter().map(|(rel, records)| (rel, records.into())).collect() };
+    let count: usize = snapshot.files.values().map(|records| records.len()).sum();
     if !args.json {
         io.progress(&format!("checking {count} record(s) in {} file(s)...", snapshot.files.len()));
     }

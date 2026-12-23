@@ -68,10 +68,21 @@ fn existing_ancestor(folder: &Path) -> Option<std::path::PathBuf> {
 
 /// Whether `root` is a store Zerus made as its own repository.
 pub fn is_private(root: &Path) -> bool {
-    let Ok(git_dir) = gitio::out(root, &["rev-parse", "--git-dir"], None, &[]) else { return false };
+    // a write knows the index's place, which is the git folder's
+    let git_dir = match gitio::index_of_write(root).and_then(|index| index.parent().map(Path::to_path_buf)) {
+        Some(dir) => dir,
+        None => match gitio::out(root, &["rev-parse", "--git-dir"], None, &[]) {
+            Ok(dir) => dir.into(),
+            Err(_) => return false,
+        },
+    };
+    // every write asks; almost no store has the marker
+    if !root.join(git_dir).join(MARKER).is_file() {
+        return false;
+    }
     let top = gitio::toplevel(root).map(|top| config::simplify(&std::fs::canonicalize(&top).unwrap_or(top)));
     let here = config::simplify(&std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
-    top.as_deref() == Some(here.as_path()) && root.join(git_dir).join(MARKER).is_file()
+    top.as_deref() == Some(here.as_path())
 }
 
 /// The author of a write to `root`: the writer by name in a private store,

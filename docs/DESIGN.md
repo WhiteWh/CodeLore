@@ -185,9 +185,11 @@ Refusals are loud: the field, the rule, what to do. Nothing is half-written.
   the live file may hold someone else's uncommitted line:
   1. read the file's blob **from `HEAD`**, not from disk;
   2. apply this one change to it;
-  3. build the tree in a private `GIT_INDEX_FILE` (`read-tree HEAD`,
-     `update-index --cacheinfo`), `commit-tree` on `HEAD`;
-  4. `update-ref refs/heads/<branch> <new> <old>` - if anyone moved the branch
+  3. build the commit on `HEAD` with one `git fast-import`, which reads only
+     the folders on the way to the file: no index, so the cost does not grow
+     with the repository. The commit waits under `refs/codelore/pending`;
+  4. `update-ref` moves `refs/heads/<branch>` from `<old>` to `<new>` and drops
+     the pending ref in one transaction - if anyone moved the branch
      in between, the update fails, and the write starts again from step 1 on
      the new `HEAD` (three tries, then a refusal);
   5. bring the live file up to date **only if** it equalled the old `HEAD` blob,
@@ -221,6 +223,13 @@ it, eight `lore add` at once in `plain` mode committed one record and lost
 seven: git's `index.lock`, and a file replaced over another writer's line. A
 write that cannot have the lock in two minutes is refused; `git add` and
 `git commit` wait up to ten seconds for an `index.lock` held by some other git.
+The push after a commit is made with the lock already given back: a slow server
+delays only the writer that pushes. Pushes take turns on `codelore-push.lock`,
+and one that finds its commit already on the remote's branch is done.
+
+While it holds the lock a write reads the store once: the branch's files are
+kept by revision, and a file parsed for the duplicate check is not parsed again
+when the branch holds the same bytes.
 
 **A write killed midway.** An agent's tool timeout kills the whole process
 tree, git included; git killed while it writes the index leaves `index.lock`,
