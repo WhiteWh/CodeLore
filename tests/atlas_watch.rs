@@ -215,7 +215,8 @@ fn atlas_watch_skips_excluded_noise_and_notices_rule_changes() {
     let start = project.atlas(&["watch", "start", "--json"]);
     project.wait_after(&start);
     std::thread::sleep(Duration::from_millis(650));
-    let initial = project.status();
+    // the files written above may still wake it once more
+    let initial = project.wait("at rest", Duration::from_secs(25), |status| status["worker"]["state"] == "idle");
     let updates = &initial["worker"]["updates"];
     assert_eq!(initial["worker"]["state"], "idle");
     assert!(!project.has_symbol("RescuedFromSaved", path));

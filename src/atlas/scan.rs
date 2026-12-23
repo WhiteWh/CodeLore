@@ -99,7 +99,11 @@ pub struct Changes {
 /// walks the whole working tree on its own (0.9, 1.4 and 0.35 s on a
 /// 6 000-file checkout - most of every `lore atlas` call), status walks it once
 /// and refreshes the index's stat cache as it goes.
-const STATUS_ARGS: &[&str] = &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=all", "--no-renames"];
+///
+/// Git LFS is left out: status starts it (ten processes, 0.5 s) to compare
+/// assets, which the map does not hold. A source file under LFS whose time
+/// changed then counts as modified and is read, which finds it as it was.
+const STATUS_ARGS: &[&str] = &["-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false", "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=all", "--no-renames"];
 
 /// `git status` with the branch header (HEAD's commit), raw and parsed.
 pub fn status(root: &Path) -> Result<(Vec<u8>, Changes), LoreError> {
@@ -142,34 +146,214 @@ pub(super) fn git_dir(root: &Path) -> std::path::PathBuf {
     dot_git
 }
 
-/// A cheap print of everything the map is built from, taken without walking
-/// the whole tree for new files: git's index file (an add, a commit, a
-/// checkout or a merge rewrites it), `git diff-files` (tracked files whose
-/// working copy differs from the index) with each such file's size and time,
-/// and the modification time of every folder the last scan saw (a file added,
-/// removed or renamed in a folder changes the folder's time). Equal prints
-/// mean a scan would find nothing new. On a 6 800-file checkout this is
-/// ~0.1 s where `git status` took ~0.5 s.
-pub fn quick_print(root: &Path, settings: &str, dirs: &BTreeSet<String>, untracked: &[String]) -> Result<String, LoreError> {
+/// A folder the quick check looks at.
+#[derive(Clone, Debug, PartialEq)]
+struct Folder {
+    /// Its size and time when `names` was taken; another one lists it again.
+    stamp: String,
+    /// A hash of the names in it that matter to the map.
+    names: String,
+    /// Holds a file git lists. The others are folders git says nothing of
+    /// (empty, or all ignored): a source file may still appear in one.
+    listed: bool,
+}
+
+/// What the quick check compares the working tree with, kept in the map.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Seen {
+    folders: BTreeMap<String, Folder>,
+    /// Untracked files the map holds, or could.
+    loose: BTreeSet<String>,
+    /// The stamp of git's index file and a hash of the entries that matter.
+    index: (String, String),
+}
+
+impl Seen {
+    pub(super) fn parse(text: &str) -> Self {
+        let mut seen = Self::default();
+        for line in text.split('\n') {
+            match line.split('\t').collect::<Vec<_>>()[..] {
+                ["i", stamp, hash] => seen.index = (stamp.to_owned(), hash.to_owned()),
+                ["u", path] => {
+                    seen.loose.insert(path.to_owned());
+                }
+                [kind @ ("d" | "e"), stamp, names, path] => {
+                    seen.folders.insert(path.to_owned(), Folder { stamp: stamp.to_owned(), names: names.to_owned(), listed: kind == "d" });
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    pub(super) fn text(&self) -> String {
+        let mut out = format!("i\t{}\t{}\n", self.index.0, self.index.1);
+        for path in &self.loose {
+            out.push_str(&format!("u\t{path}\n"));
+        }
+        for (path, folder) in &self.folders {
+            out.push_str(&format!("{}\t{}\t{}\t{path}\n", if folder.listed { "d" } else { "e" }, folder.stamp, folder.names));
+        }
+        out
+    }
+
+    /// Takes over what a scan found; false when that is not what the last
+    /// [`Seen::print`] was taken over, so the print says nothing about it. A
+    /// folder new to the scan has no names yet: a listing taken now could
+    /// postdate the scan, so the next check takes it and scans once more.
+    pub(super) fn follow(&mut self, scan: &Scan) -> bool {
+        let known: BTreeSet<&String> = self.folders.iter().filter(|(_, folder)| folder.listed).map(|(path, _)| path).collect();
+        let same = known.iter().copied().eq(scan.folders.iter()) && self.loose == scan.loose;
+        if !same {
+            self.folders.retain(|path, folder| {
+                folder.listed = scan.folders.contains(path);
+                folder.listed || !path.is_empty()
+            });
+            for path in &scan.folders {
+                self.folders.entry(path.clone()).or_insert_with(|| Folder { stamp: String::new(), names: String::new(), listed: true });
+            }
+            self.loose = scan.loose.clone();
+        }
+        same
+    }
+
+    /// A cheap print of everything the map is built from, without walking the
+    /// working tree: git's index (its entries are read again only when the
+    /// file changed), `git diff-files` (tracked files whose working copy
+    /// differs) and the known untracked files with their sizes and times, and
+    /// the names in every folder, listed again only when the folder's time
+    /// changed. Only what the map could hold counts: a saved asset, a commit
+    /// of other files or a build output leaves the print as it was. Equal
+    /// prints mean a scan would find nothing new.
+    pub(super) fn print(&mut self, config: &Config, settings: &str) -> Result<String, LoreError> {
+        let root = &config.root;
+        let rules = SourceRules::load(config, root)?;
+        let mut hasher = Sha1::new();
+        hasher.update(settings.as_bytes());
+        let index = stamp(&git_dir(root).join("index"));
+        if index != self.index.0 || self.index.1.is_empty() {
+            let mut entries = Sha1::new();
+            for line in split_z(&git(root, &["ls-files", "-s", "-z"])?) {
+                if line.split_once('\t').is_some_and(|(_, path)| rules.matters(path)) {
+                    entries.update(line.as_bytes());
+                    entries.update([0]);
+                }
+            }
+            self.index = (index, format!("{:x}", entries.finalize()));
+        }
+        hasher.update(self.index.1.as_bytes());
+        let changed: Vec<String> = split_z(&git(root, &["diff-files", "--name-only", "-z", "--ignore-submodules=all"])?).filter(|path| rules.matters(path)).collect();
+        // An untracked file edited in place changes neither git's index nor its
+        // folder's time: its own size and time are taken, file by file.
+        for path in changed.iter().chain(&self.loose) {
+            hasher.update(path.as_bytes());
+            hasher.update(stamp(&root.join(path)).as_bytes());
+        }
+        self.look(root, &rules);
+        for (path, folder) in &self.folders {
+            hasher.update(path.as_bytes());
+            hasher.update([0]);
+            hasher.update(folder.names.as_bytes());
+        }
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    /// Lists every folder whose time changed, and the folders found in them
+    /// that git does not list.
+    fn look(&mut self, root: &Path, rules: &SourceRules) {
+        let known: Vec<(&String, &Folder)> = self.folders.iter().collect();
+        let stale: Vec<(String, bool, Option<Listing>)> = in_parallel(&known, |(path, folder)| {
+            let now = stamp(&folder_path(root, path));
+            (now != folder.stamp).then(|| ((*path).clone(), folder.listed, list_folder(root, path, now, rules)))
+        }).into_iter().flatten().collect();
+        let mut found = Vec::new();
+        for (path, listed, listing) in stale {
+            match listing {
+                Some(listing) => {
+                    found.extend(listing.folders);
+                    self.folders.insert(path, Folder { stamp: listing.stamp, names: listing.names, listed });
+                }
+                None if listed => {
+                    self.folders.insert(path, Folder { stamp: "-".to_owned(), names: "-".to_owned(), listed });
+                }
+                None => {
+                    self.folders.remove(&path);
+                }
+            }
+        }
+        while let Some(path) = found.pop() {
+            if self.folders.contains_key(&path) || rules.leaves_out(&path) {
+                continue;
+            }
+            let now = stamp(&folder_path(root, &path));
+            let Some(listing) = list_folder(root, &path, now, rules) else { continue };
+            // Through folders that hold nothing but folders; not down into a
+            // build's output, which git ignores as a whole.
+            if !listing.files {
+                found.extend(listing.folders);
+            }
+            self.folders.insert(path, Folder { stamp: listing.stamp, names: listing.names, listed: false });
+        }
+    }
+}
+
+fn folder_path(root: &Path, path: &str) -> std::path::PathBuf {
+    if path.is_empty() { root.to_path_buf() } else { root.join(path) }
+}
+
+struct Listing {
+    stamp: String,
+    names: String,
+    folders: Vec<String>,
+    /// Whether it holds any file at all.
+    files: bool,
+}
+
+/// The names in a folder that matter: folders, and files the map could hold.
+/// `stamp` was taken before, so a file that comes meanwhile is seen next time.
+fn list_folder(root: &Path, path: &str, stamp: String, rules: &SourceRules) -> Option<Listing> {
+    let mut names = BTreeSet::new();
+    let (mut folders, mut files) = (Vec::new(), false);
+    for entry in fs::read_dir(folder_path(root, path)).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let inside = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if name != ".git" {
+                names.insert(format!("{name}/"));
+                folders.push(inside);
+            }
+        } else {
+            files = true;
+            if rules.matters(&inside) {
+                names.insert(name);
+            }
+        }
+    }
     let mut hasher = Sha1::new();
-    hasher.update(settings.as_bytes());
-    hasher.update(stamp(&git_dir(root).join("index")).as_bytes());
-    let changed = git(root, &["diff-files", "--name-only", "-z", "--ignore-submodules=all"])?;
-    hasher.update(&changed);
-    for path in split_z(&changed) {
-        hasher.update(stamp(&root.join(&path)).as_bytes());
+    for name in &names {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
     }
-    for dir in dirs {
-        hasher.update(dir.as_bytes());
-        hasher.update(stamp(&if dir.is_empty() { root.to_path_buf() } else { root.join(dir) }).as_bytes());
+    Some(Listing { stamp, names: format!("{:x}", hasher.finalize()), folders, files })
+}
+
+/// `work` over `items` in order, on a few threads: asking Windows about a
+/// file takes ~0.1 ms, and a large repository has tens of thousands.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    in_parts(&items.chunks(256).collect::<Vec<_>>(), |part| part.iter().map(&work).collect())
+}
+
+/// [`in_parallel`], a part of the items at a time.
+fn in_parts<T: Sync, R: Send>(parts: &[&[T]], work: impl Fn(&[T]) -> Vec<R> + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+    if threads == 1 || parts.len() < 2 {
+        return parts.iter().flat_map(|part| work(part)).collect();
     }
-    // An untracked file edited in place changes neither git's index nor its
-    // folder's time: its own size and time are taken, file by file.
-    for path in untracked {
-        hasher.update(path.as_bytes());
-        hasher.update(stamp(&root.join(path)).as_bytes());
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    std::thread::scope(|scope| {
+        let work = &work;
+        let running: Vec<_> = parts.chunks(parts.len().div_ceil(threads)).map(|share| scope.spawn(move || share.iter().flat_map(|part| work(part)).collect::<Vec<R>>())).collect();
+        running.into_iter().flat_map(|part| part.join().expect("a scan thread")).collect()
+    })
 }
 
 /// `git status --porcelain=v2 -z --no-renames` output: `1 XY ... <path>` for a
@@ -425,10 +609,21 @@ impl SourceRules {
     }
 
     fn wanted(&self, path: &str) -> Option<Lang> {
-        if self.excludes(path, false) {
-            return None;
-        }
-        language(path, &self.include)
+        // the name first: it costs nothing, and most files of a large
+        // repository are assets
+        let lang = language(path, &self.include)?;
+        (!self.excludes(path, false)).then_some(lang)
+    }
+
+    /// Whether a change of this file can change the map: a file it holds, or
+    /// one that says which files git lists.
+    fn matters(&self, path: &str) -> bool {
+        path == ".gitignore" || path.ends_with("/.gitignore") || self.wanted(path).is_some()
+    }
+
+    /// Whether nothing in this folder can be in the map.
+    fn leaves_out(&self, folder: &str) -> bool {
+        self.lore_dir.trim_end_matches('/') == folder || self.excludes(folder, true)
     }
 }
 
@@ -558,48 +753,74 @@ pub(super) fn read_source(root: &Path, path: &str, max_bytes: u64) -> io::Result
 
 /// The files of the repository the map holds, by path.
 pub fn scan(config: &Config) -> Result<BTreeMap<String, Entry>, LoreError> {
-    Ok(scan_with(config, &changes(config)?)?.0)
+    Ok(scan_with(config, &changes(config)?)?.entries)
 }
 
-/// [`scan`] with the working tree's changes already read; also every folder
-/// that holds a tracked or untracked file, and their parents (see [`quick_print`]).
-pub fn scan_with(config: &Config, changes: &Changes) -> Result<(BTreeMap<String, Entry>, BTreeSet<String>), LoreError> {
+/// What one scan of the working tree found.
+pub struct Scan {
+    pub entries: BTreeMap<String, Entry>,
+    /// Every folder that holds a tracked or untracked file, and their parents,
+    /// but for those the rules leave out.
+    folders: BTreeSet<String>,
+    /// The untracked files the map could hold.
+    loose: BTreeSet<String>,
+}
+
+/// [`scan`] with the working tree's changes already read.
+pub fn scan_with(config: &Config, changes: &Changes) -> Result<Scan, LoreError> {
     let root = &config.root;
     let scope = GitScope::new(config)?;
     let max_bytes = config.atlas.max_kib * 1024;
     let rules = SourceRules::load(config, scope.checkout)?;
-    let mut out = BTreeMap::new();
-    let mut safe_dirs = BTreeMap::new();
-    let mut dirs: BTreeSet<String> = BTreeSet::from([String::new()]);
-    let mut add_dirs = |path: &str| {
+    let mut folders = BTreeSet::from([String::new()]);
+    // Whether a folder is left out, each asked about once.
+    let mut out: std::collections::HashMap<String, bool> = std::collections::HashMap::from([(String::new(), false)]);
+    let mut add_folders = |path: &str| {
+        let mut new = Vec::new();
         let mut at = path;
         while let Some((parent, _)) = at.rsplit_once('/') {
-            if !dirs.insert(parent.to_owned()) {
+            if out.contains_key(parent) {
                 break;
             }
+            new.push(parent);
             at = parent;
         }
+        for folder in new.into_iter().rev() {
+            let above = folder.rsplit_once('/').map_or("", |(above, _)| above);
+            let left_out = out[above] || rules.leaves_out(&scope.repo_path(folder));
+            out.insert(folder.to_owned(), left_out);
+            if !left_out {
+                folders.insert(folder.to_owned());
+            }
+        }
+        out[path.rsplit_once('/').map_or("", |(parent, _)| parent)]
     };
     let (deleted, modified) = (&changes.deleted, &changes.modified);
+    let mut tracked = Vec::new();
     for line in split_z(&scope.git(&["ls-files", "-s", "-z"])?) {
         let Some((meta, repo_path)) = line.split_once('\t') else { continue };
         let Some(path) = scope.local_path(repo_path) else { continue };
-        add_dirs(path);
+        let left_out = add_folders(path);
         let mut parts = meta.split_whitespace();
         let (Some(mode), Some(blob)) = (parts.next(), parts.next()) else { continue };
-        if mode == "160000" || mode == "120000" || deleted.contains(path) || modified.contains(path) {
+        if left_out || mode == "160000" || mode == "120000" || deleted.contains(path) || modified.contains(path) {
             continue;
         }
         let Some(lang) = rules.wanted(repo_path) else { continue };
-        let size = source_metadata(root, path, &mut safe_dirs).map(|meta| meta.len()).unwrap_or(0);
-        if size == 0 || size > max_bytes {
-            continue;
-        }
-        out.insert(path.to_owned(), Entry { path: path.to_owned(), blob: blob.to_owned(), lang });
+        tracked.push(Entry { path: path.to_owned(), blob: blob.to_owned(), lang });
     }
     for path in &changes.untracked {
-        add_dirs(path);
+        add_folders(path);
     }
+    // Sorted by path, so each thread asks about a folder of its own part once.
+    let parts: Vec<&[Entry]> = tracked.chunks(256).collect();
+    let fits: Vec<bool> = in_parts(&parts, |part| {
+        let mut safe_dirs = BTreeMap::new();
+        part.iter().map(|entry| source_metadata(root, &entry.path, &mut safe_dirs).is_some_and(|meta| meta.len() > 0 && meta.len() <= max_bytes)).collect()
+    });
+    let mut entries: BTreeMap<String, Entry> = tracked.into_iter().zip(fits).filter(|(_, fits)| *fits).map(|(entry, _)| (entry.path.clone(), entry)).collect();
+    let loose = changes.untracked.iter().filter(|path| rules.matters(&scope.repo_path(path))).cloned().collect();
+    let mut safe_dirs = BTreeMap::new();
     for path in changes.modified.iter().chain(&changes.untracked).cloned() {
         let Some(lang) = rules.wanted(&scope.repo_path(&path)) else { continue };
         let size = source_metadata(root, &path, &mut safe_dirs).map(|meta| meta.len()).unwrap_or(0);
@@ -610,9 +831,9 @@ pub fn scan_with(config: &Config, changes: &Changes) -> Result<(BTreeMap<String,
         if bytes.is_empty() {
             continue;
         }
-        out.insert(path.clone(), Entry { blob: blob_id(&bytes), path, lang });
+        entries.insert(path.clone(), Entry { blob: blob_id(&bytes), path, lang });
     }
-    Ok((out, dirs))
+    Ok(Scan { entries, folders, loose })
 }
 
 /// A file's text when it is text: NUL in its first 8 KiB means binary. CRLF

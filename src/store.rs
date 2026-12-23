@@ -243,14 +243,46 @@ pub fn relative(root: &Path, path: &Path) -> String {
 }
 
 pub fn load_worktree(root: &Path, lore_dir: &str) -> Result<Snapshot> {
-    let mut files = BTreeMap::new();
+    let mut read = Vec::new();
     for path in lore_files(root, lore_dir) {
         let rel = relative(root, &path);
         let bytes = std::fs::read(&path).map_err(|error| LoreError::new(format!("{rel}: {error}")))?;
-        let records = crate::gitio::parsed(root, &rel, bytes.into(), |bytes| parse(bytes, &rel))?;
+        let known = crate::gitio::is_parsed(root, &rel, &bytes);
+        read.push((rel, std::sync::Arc::new(bytes), known));
+    }
+    let mut fresh = parse_all(&read);
+    let mut files = BTreeMap::new();
+    for (at, (rel, bytes, _)) in read.into_iter().enumerate() {
+        let records = crate::gitio::parsed(root, &rel, bytes, |bytes| fresh.remove(&at).unwrap_or_else(|| parse(bytes, &rel)))?;
         files.insert(rel, records);
     }
     Ok(Snapshot { files })
+}
+
+/// The files not parsed yet, by position, on a few threads: most commands
+/// read the whole store, and 19 MB took one thread a third of a second.
+fn parse_all(files: &[(String, std::sync::Arc<Vec<u8>>, bool)]) -> BTreeMap<usize, Result<Vec<Value>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut todo: Vec<usize> = (0..files.len()).filter(|at| !files[*at].2).collect();
+    let bytes: usize = todo.iter().map(|at| files[*at].1.len()).sum();
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8).min(todo.len());
+    if threads < 2 || bytes < 256 * 1024 {
+        return BTreeMap::new(); // parsed one by one, as asked for
+    }
+    // the largest first, so that none is left for the end alone
+    todo.sort_by_key(|at| std::cmp::Reverse(files[*at].1.len()));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let work = || {
+            let mut done = Vec::new();
+            while let Some(at) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                done.push((*at, parse(&files[*at].1, &files[*at].0)));
+            }
+            done
+        };
+        let running: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        running.into_iter().flat_map(|thread| thread.join().expect("a parsing thread")).collect()
+    })
 }
 
 /// Each record is in the file its kind and area name; ids are unique.

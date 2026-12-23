@@ -441,28 +441,32 @@ impl Atlas {
         let settings = format!("{:?}|{:?}|{:?}|{}|{:?}|{:?}",
             config.dir, config.atlas.include, config.atlas.exclude,
             config.atlas.max_kib, config.atlas.exclude_files, exclude_files);
-        // The quick print over the folders the last scan saw: when it is the same,
+        // The quick print over what the last scan saw: when it is the same,
         // nothing a scan could find has changed. It is taken before the scan, so
-        // an edit made while scanning shows up next time.
-        let dirs: BTreeSet<String> = self.meta("dirs").map(|text| text.split('\n').map(str::to_owned).collect()).unwrap_or_default();
-        let untracked: Vec<String> = self.meta("untracked").map(|text| text.split('\n').filter(|path| !path.is_empty()).map(str::to_owned).collect()).unwrap_or_default();
-        let print = if dirs.is_empty() || kind != RefreshKind::Quick || config.atlas.checkout.is_some() {
+        // an edit made while scanning shows up next time. It counts only over
+        // the scan it was left by: an older lore writes `checked` alone.
+        let before = self.meta("seen").unwrap_or_default();
+        let mut seen = scan::Seen::parse(&before);
+        let print = if kind != RefreshKind::Quick || config.atlas.checkout.is_some() || before.is_empty() {
             String::new()
         } else {
-            scan::quick_print(&config.root, &settings, &dirs, &untracked)?
+            seen.print(config, &settings)?
         };
-        if !print.is_empty() && self.meta("fingerprint").as_deref() == Some(print.as_str()) && self.meta("graph").is_some() {
+        let last = self.meta("checked").unwrap_or_default();
+        if !print.is_empty() && self.meta("seen_print") == Some(format!("{print} {last}")) && self.meta("graph").is_some() {
+            let now = seen.text();
+            if now != before {
+                // A folder's time moved and its names did not. A busy map
+                // only means the folder is listed again next time.
+                let _ = self.set_meta("seen", &now);
+            }
             return Ok(Refresh::default());
         }
         let changes = scan::changes(config)?;
-        let (wanted, seen_dirs) = scan::scan_with(config, &changes)?;
+        let found = scan::scan_with(config, &changes)?;
+        let print = if seen.follow(&found) { print } else { String::new() };
+        let wanted = found.entries;
         let untracked_paths: BTreeSet<&str> = changes.untracked.iter().map(String::as_str).collect();
-        // The untracked files this scan saw: the next print takes their stamps.
-        // A different list than the print was taken over means no print yet.
-        let print = if changes.untracked == untracked { print } else { String::new() };
-        // New folders: no print yet (one taken now could postdate the scan); the
-        // next call takes one over these folders and scans once more.
-        let print = if dirs == seen_dirs { print } else { String::new() };
         let mut known: HashMap<String, String> = HashMap::new();
         {
             let mut statement = self.db.prepare("SELECT path, blob FROM files").map_err(error)?;
@@ -515,8 +519,10 @@ impl Atlas {
                 params![info.edges.to_string(), settings, now],
             ).map_err(error)?;
         }
-        tx.execute("INSERT OR REPLACE INTO meta VALUES('fingerprint', ?1), ('untracked', ?2), ('dirs', ?3), ('checked', ?4)",
-            params![print, changes.untracked.join("\n"), seen_dirs.into_iter().collect::<Vec<_>>().join("\n"), now]).map_err(error)?;
+        tx.execute("INSERT OR REPLACE INTO meta VALUES('fingerprint', ''), ('seen_print', ?1), ('seen', ?2), ('checked', ?3)",
+            params![if print.is_empty() { print } else { format!("{print} {now}") }, seen.text(), now]).map_err(error)?;
+        // an older lore's, over every folder of the repository
+        tx.execute("DELETE FROM meta WHERE key IN ('dirs', 'untracked')", []).map_err(error)?;
         check_active()?;
         tx.commit().map_err(error)?;
         Ok(info)

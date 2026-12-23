@@ -273,6 +273,11 @@ impl Drop for Batch {
     }
 }
 
+/// Whether [`parsed`] would answer for these bytes without parsing.
+pub(crate) fn is_parsed(root: &Path, relative: &str, bytes: &[u8]) -> bool {
+    kept(root, |kept| kept.parsed.get(relative).filter(|(known, _)| known.as_slice() == bytes).map(|_| ())).is_some()
+}
+
 /// `parse` of one lore file, or the records the write in progress already has
 /// for the same bytes: the working tree's file and the branch's are mostly one.
 pub(crate) fn parsed(root: &Path, relative: &str, bytes: std::sync::Arc<Vec<u8>>, parse: impl FnOnce(&[u8]) -> Result<Vec<serde_json::Value>>) -> Result<Records> {

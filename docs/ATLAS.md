@@ -362,8 +362,11 @@ lore atlas search "UInventoryWeapon::Equip" --snapshot --text-only
 The worker builds the first text index and refreshes it after batches of file
 changes. Events under folders Atlas never indexes (`target`, `build`,
 `node_modules`, `dist`, `vendor`, `.venv`, `__pycache__`) are ignored. A refresh
-after file events starts from the quick check of `git diff-files` and folder
-stamps. Every 30 seconds the worker also reconciles fully with Git to recover
+after file events starts from the quick check, as every command without the
+worker does: the entries of git's index, `git diff-files`, the known untracked
+files and the names in each folder, and of those only what the map could hold.
+A saved asset, a build output or a commit of other files causes no scan.
+Every 30 seconds the worker also reconciles fully with Git to recover
 changes outside the watcher, including Git ignore rules stored outside the
 checkout.
 Use the same `LORE_CACHE` for the worker and its queries.
