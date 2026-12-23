@@ -800,3 +800,21 @@ fn rust_symbol_search_preserves_qualified_names_across_sources() {
     assert_eq!(symbols("Alpha::Sword::Equip", &["--source", "unreal", "--lang", "cpp", "--path", exact]), [engine_hit]);
     assert!(symbols("Missing::Sword::Equip", &[]).is_empty());
 }
+
+#[test]
+fn a_search_over_its_budget_remembers_the_gap_until_it_is_filled() {
+    let repo = Repo::new(true);
+    let config = codelore::config::load(&repo.root).unwrap();
+    let mut atlas = codelore::atlas::store::Atlas::open_at(&repo.root.join(".map.sqlite"), &repo.root).unwrap();
+    atlas.refresh(&config).unwrap();
+    let model = Counting(std::sync::atomic::AtomicUsize::new(0));
+    let fill = |atlas: &codelore::atlas::store::Atlas, budget| atlas.ensure_vectors(&model, "gap-model", "", budget, &mut |_, _| {}).unwrap();
+    let (_, missing) = fill(&atlas, Some(0));
+    assert!(missing > 0);
+    assert_eq!(fill(&atlas, Some(0)), (0, missing), "remembered");
+    std::fs::write(repo.root.join("src/gap.rs"), format!("fn one_more() {{}} // {}\n", repo.root.display())).unwrap();
+    atlas.refresh(&config).unwrap();
+    assert_eq!(fill(&atlas, Some(0)), (0, missing + 1), "counted again for a changed map");
+    assert_eq!(fill(&atlas, Some(missing + 1)).1, 0, "a budget that covers it embeds");
+    assert_eq!(fill(&atlas, Some(0)), (0, 0));
+}

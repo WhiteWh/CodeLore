@@ -584,12 +584,27 @@ impl Atlas {
             self.db.execute("DELETE FROM vectors", []).map_err(error)?;
             self.set_meta("vector_model", &format!("{model}/{dimension}"))?;
         }
+        // A search has a budget and gives up over it; reading thousands of
+        // pieces to find that out again took each one 1.6 s. The answer holds
+        // for this map's revision, and for ten minutes when another clone may
+        // have made the vectors meanwhile.
+        let shared_key = format!("{model}/{dimension}/t{}", crate::embed::token_cap(usize::MAX));
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        let revision = format!("{shared_key} {}", self.meta("project_revision").unwrap_or_default());
+        if let Some(budget) = budget {
+            let gap = self.meta("vector_gap").unwrap_or_default();
+            if let [at, missing, of] = gap.splitn(3, ' ').collect::<Vec<_>>()[..] {
+                let (at, missing) = (at.parse::<u64>().unwrap_or(0), missing.parse::<usize>().unwrap_or(0));
+                if of == revision && missing > budget && since.abs_diff(at) < 600 {
+                    return Ok((0, missing));
+                }
+            }
+        }
         let mut todo = self.missing_vectors(model)?;
         // Vectors another clone (or an earlier map of this one) already made
         // are taken from the shared cache rather than made again: a piece's
         // hash covers its path, symbols and text, so a clone of the same tree
         // finds nearly all of them there.
-        let shared_key = format!("{model}/{dimension}/t{}", crate::embed::token_cap(usize::MAX));
         let shared = SharedVectors::open(&shared_key);
         if let Some(shared) = &shared {
             // A map's own vectors go to the shared cache once, so the clones
@@ -615,7 +630,11 @@ impl Atlas {
         }
         let take = budget.map_or(todo.len(), |budget| budget.min(todo.len()));
         if budget.is_some() && todo.len() > take {
+            self.set_meta("vector_gap", &format!("{since} {} {revision}", todo.len()))?;
             return Ok((0, todo.len()));
+        }
+        if self.meta("vector_gap").is_some() {
+            self.db.execute("DELETE FROM meta WHERE key = 'vector_gap'", []).map_err(error)?;
         }
         let mut done = 0;
         for batch in todo[..take].chunks(64) {

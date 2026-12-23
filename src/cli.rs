@@ -1410,7 +1410,10 @@ fn find_in_stores(ctx: &mut Ctx, finder: &dyn Finder, spec: &str, query: &str, l
 
 fn cmd_for(ctx: &mut Ctx, io: &mut Io) -> Result<i32> {
     let target = ctx.args.positional[0].clone();
-    let records = ctx.records()?;
+    let records = match ctx.indexed_records() {
+        Some(records) => records,
+        None => ctx.records()?,
+    };
     let found = search::for_target(&ctx.config, &records, &target, &Filters { all: ctx.args.flag("all"), ..Filters::default() });
     if ctx.args.json {
         io.json(&Value::Array(found));
@@ -1474,8 +1477,14 @@ fn show_items(io: &mut Io, records: &[Value], items: &[Value]) {
 
 fn cmd_exists(ctx: &mut Ctx, io: &mut Io) -> Result<i32> {
     let mut result = Map::new();
+    // The index answers for a record that is there, as in `show`; for one it
+    // does not have, the store and the branch are asked.
+    let index = index::open_index(&ctx.config).ok().and_then(|mut index| index.refresh().ok().map(|_| index));
     for id in ctx.args.positional.clone() {
-        let (record, _) = ctx.record(&id)?;
+        let record = match index.as_ref().and_then(|index| index.get(&id).ok().flatten()) {
+            Some(record) => Some(record),
+            None => ctx.record(&id)?.0,
+        };
         let value = match record {
             None => Value::Null,
             Some(record) => json!({"kind": record.get("kind"), "status": record.get("status"), "title": record.get("title").cloned().unwrap_or(json!(""))}),
